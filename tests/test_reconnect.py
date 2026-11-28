@@ -1387,3 +1387,134 @@ class TestReviewCloseDuringOpenE2E:
             assert calls == []
             assert await _direct_lives() == {}
             await stream.stop()
+
+
+# ==================== v0.51.0 — live streams across an SDK reconnect (AC-11) ====================
+
+
+#: A fast SDK reconnect: its default number of attempts, short waits between them.
+_SDK_FAST = ReconnectPolicy(delay=0.05, max_delay=0.2)
+
+
+class _Status:
+    """The status events of a guarded client, read through the guard's internal observer hook."""
+
+    def __init__(self, client: Any) -> None:
+        self.reconnecting = asyncio.Event()
+        self.reconnected = asyncio.Event()
+        self.disconnected = asyncio.Event()
+        client._orm_guard.observers.append(self._on)
+
+    def _on(self, event: str) -> None:
+        if event == "reconnecting":
+            self.reconnecting.set()
+        elif event == "connected" and self.reconnecting.is_set():
+            self.reconnected.set()
+        elif event == "disconnected":
+            self.disconnected.set()
+
+
+def _open(kind: str, on_reconnect: Any) -> Any:
+    """A stream of *kind* on :class:`Reconnected`, not started: typed ``live()``, typed ``live()`` with a filter, or
+    ``watch(diff=True)``."""
+    if kind == "live":
+        return Reconnected.objects().live(on_reconnect=on_reconnect)
+    if kind == "live-filter":
+        return Reconnected.objects().filter(role="admin").live(on_reconnect=on_reconnect)
+    return Reconnected.objects().watch(diff=True, on_reconnect=on_reconnect)
+
+
+def _record_id(kind: str, event: Any) -> str:
+    """The id of the record a stream of *kind* reported."""
+    if kind == "watch-diff":
+        return str(event["record"].id)
+    return str(event.record_id).split(":", 1)[-1]
+
+
+@pytest.mark.usefixtures("fast_backoff")
+@pytest.mark.parametrize("kind", ["live", "live-filter", "watch-diff"])
+class TestStreamAcrossSdkReconnectE2E:
+    """AC-11: with the SDK's reconnect on, a stream resubscribes on the same client once it is back, and on a new
+    client after the SDK gave up."""
+
+    async def test_the_stream_resumes_on_the_same_client(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            status = _Status(client)
+            async with _open(kind, lambda old, new: calls.append((old, new))) as stream:
+                old = stream.live_id
+                before = proxy.connections
+                proxy.cut()
+                await _resubscribed(stream, old)
+
+                await Reconnected(id="after", name="x", role="admin").save()
+
+                assert _record_id(kind, await _next_within(stream)) == "after"
+                assert status.reconnected.is_set()
+                assert calls == [(old, stream.live_id)] and old != stream.live_id
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert proxy.connections == before + 1
+                assert list(await _direct_lives()) == [str(stream.live_id)]
+
+    async def test_the_stream_follows_the_reconnected_reader_through_a_second_cut(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            async with _open(kind, lambda old, new: calls.append((old, new))) as stream:
+                first = stream.live_id
+                proxy.cut()
+                await _resubscribed(stream, first)
+                second = stream.live_id
+                proxy.cut()
+                await _resubscribed(stream, second)
+
+                await Reconnected(id="twice", name="x", role="admin").save()
+
+                assert _record_id(kind, await _next_within(stream)) == "twice"
+                assert [old for old, _new in calls] == [first, second]
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert list(await _direct_lives()) == [str(stream.live_id)]
+
+    async def test_the_stream_resumes_on_a_new_client_after_the_sdk_gave_up(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            status = _Status(client)
+            async with _open(kind, lambda old, new: calls.append((old, new))) as stream:
+                stream.reconnect_max_attempts = None
+                old = stream.live_id
+                proxy.refuse()
+                proxy.cut()
+                await asyncio.wait_for(status.disconnected.wait(), 10)
+                proxy.accept()
+                await _resubscribed(stream, old, timeout=10)
+
+                await Reconnected(id="later", name="x", role="admin").save()
+
+                assert _record_id(kind, await _next_within(stream)) == "later"
+                assert calls == [(old, stream.live_id)]
+                assert await SurrealDBConnectionManager.get_client() is not client
+                assert list(await _direct_lives()) == [str(stream.live_id)]
+
+    async def test_stop_during_the_sdk_reconnect_cancels_the_resubscription(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            status = _Status(client)
+            stream = await _open(kind, lambda old, new: calls.append((old, new))).start()
+            proxy.refuse()
+            proxy.cut()
+            await asyncio.wait_for(status.reconnecting.wait(), 10)
+
+            stopping = asyncio.ensure_future(stream.stop())
+            await asyncio.sleep(0.1)
+            proxy.accept()
+            await asyncio.wait_for(stopping, 10)
+            await asyncio.wait_for(status.reconnected.wait(), 10)
+            await asyncio.sleep(0.3)  # room for a resubscription that was not cancelled to show up
+
+            assert stream.is_active is False
+            assert calls == []
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert await _direct_lives() == {}

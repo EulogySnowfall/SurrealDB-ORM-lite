@@ -3666,6 +3666,11 @@ class SurrealDBConnectionManager:
         is not a refusal either: the live query died with the socket, so the call ends as it does
         on a dead client, and raises nothing.
 
+        With the SDK's reconnect on (v0.51.0), a KILL made while the shared client reconnects waits
+        for it like any request; once it is back, the server no longer knows the uuid, so the call
+        is the no-op above. A KILL caught by the drop never retires that client: the connection
+        manager's guard decides what becomes of it.
+
         :param query_uuid: the uuid of a running live query, e.g. ``stream.live_id``.
         :raises SurrealDbError: if the server refuses the kill for a reason other than an
             unknown uuid. The readers are released anyway, but the uuid is **not** recorded as
@@ -3682,7 +3687,8 @@ class SurrealDBConnectionManager:
             if client is None or is_dead(client):
                 # Before any await: a resubscribe woken by the same drop must find the reader gone.
                 release_subscribers(query_uuid)
-                if client is not None:
+                # A guarded client the SDK gave up on refuses its requests already; the manager replaces it.
+                if client is not None and not _client.replays(client):
                     await _client.retire(client, _DROPPED_TEXT, retryable=True)
                 mark_killed(query_uuid)
                 return
@@ -3698,8 +3704,10 @@ class SurrealDBConnectionManager:
                 if cancellation_lost(exc):
                     raise asyncio.CancelledError from exc  # the SDK raised over the caller's cancellation
                 if await cls._dropped_under_request(client, exc):
-                    # The server never answered: the connection went down with the request in flight.
-                    await _client.retire(client, _DROPPED_TEXT, retryable=True)
+                    # The server never answered: the connection went down with the request in flight. A client the
+                    # SDK reconnects behind the guard is not retired (v0.51.0, D20): the guard owns its lifecycle.
+                    if not _client.replays(client):
+                        await _client.retire(client, _DROPPED_TEXT, retryable=True)
                 elif not cls._is_unknown_live_query(exc):
                     raise SurrealDbError(f"Failed to kill live query {query_uuid}: {exc}") from exc
             mark_killed(query_uuid)

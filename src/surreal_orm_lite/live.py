@@ -918,12 +918,23 @@ class LiveStream:
         and then restored count as no change. All of it is read on *manager*, the stream's
         connection (v0.29.0): its settings and session.
 
+        **The same client (v0.51.0, D19).** A shared client the SDK reconnects behind the manager's
+        guard comes back as the identity it had, or not at all: the guard fails closed otherwise.
+        So a resubscription on the very client the stream last subscribed on, while that client
+        still carries the very stamp the stream recorded (the whole :class:`IdentityStamp`, its
+        serial included: no identity was set on it since), is allowed whatever the stamp's
+        ``replayable`` says. That is what lets a ``store=False`` stream survive a drop. Checked
+        before a client is acquired on the client cached for the loop, and again on the client
+        acquired.
+
         :raises SurrealDbAuthenticationError: the stream started under an identity a reconnect
             cannot restore (``store=False``), or that identity is no longer the one a reconnect
             restores (signin, signup, authenticate, invalidate, clear_session, set_connection or a
             setter, or a session the server refused to replay).
         """
         started = self._identity
+        if self._on_same_client(manager, manager._cached_client() if client is None else client):
+            return
         if started is None or not started[1]:
             raise SurrealDbAuthenticationError(
                 f"The live query on {self._table!r} was opened under an identity the connection "
@@ -939,6 +950,16 @@ class LiveStream:
                 "clear_session, set_connection or a setter, or a refused session replay). It is not "
                 "resubscribed: the new subscription would run with different permissions."
             )
+
+    def _on_same_client(self, manager: type[SurrealDBConnectionManager], client: Any) -> bool:
+        """Whether *client* is the client the stream last subscribed on, reconnected by the SDK behind the guard and
+        still serving, and still carries the very stamp the stream recorded (:meth:`_check_identity`)."""
+        started = self._identity
+        if started is None or client is None or client is not self._client:
+            return False
+        if not _client.replays(client) or _client.is_retired(client):
+            return False
+        return manager._identity_of(client) == started
 
     async def _start_on(self, manager: type[SurrealDBConnectionManager], client: Any) -> UUID:
         """Run the starter, shielded: a stop() landing mid-request must not orphan its result."""

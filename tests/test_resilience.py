@@ -2645,3 +2645,226 @@ class TestIdentityGuardExpiryE2E:
                 assert await _client.query(fresh, "RETURN [$auth.id, $token.ID];") == [None, "root"]
         finally:
             await self._drop_access()
+
+
+#: The table the live-stream tests watch, open to record users.
+_LIVE_TABLE = "ResLiveRow"
+
+
+class ResLiveRow(BaseSurrealModel):
+    id: str
+    n: int = 0
+
+
+@pytest.fixture
+def fast_streams(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The streams' own resubscription backoff shrunk, so the tests measure behaviour, not patience."""
+    from surreal_orm_lite.live import LiveModelStream, LiveStream
+
+    for cls in (LiveStream, LiveModelStream):
+        monkeypatch.setattr(cls, "reconnect_delay", 0.05)
+        monkeypatch.setattr(cls, "reconnect_max_delay", 0.2)
+
+
+async def _define_live_table(client: Any) -> None:
+    await _client.query(
+        client, f"REMOVE TABLE IF EXISTS {_LIVE_TABLE}; DEFINE TABLE {_LIVE_TABLE} SCHEMALESS PERMISSIONS FULL;"
+    )
+
+
+async def _drop_live_table() -> None:
+    async with orm_client(_LIVE_TABLE):
+        pass
+    await SurrealDBConnectionManager.unset_connection()
+
+
+async def _moved(stream: Any, old: Any, timeout: float = 10.0) -> None:
+    """Until *stream* runs under a live query other than *old*."""
+    async with asyncio.timeout(timeout):
+        while stream.live_id is None or stream.live_id == old:
+            await asyncio.sleep(0.01)
+
+
+async def _next(stream: Any, timeout: float = 5.0) -> Any:
+    async with asyncio.timeout(timeout):
+        return await anext(stream)
+
+
+async def _server_lives() -> list[str]:
+    """The live queries the server holds on :data:`_LIVE_TABLE`, read on a connection of its own."""
+    async with SurrealDBConnectionManager.ephemeral_client() as root:
+        await root.signin({"username": "root", "password": "root"})
+        await root.use("ns", "db")
+        info = await _client.query(root, f"INFO FOR TABLE {_LIVE_TABLE};")
+    return sorted(dict(info.get("lives") or {}))
+
+
+def _live_selects(proxy: CuttableProxy) -> int:
+    """How many ``LIVE SELECT`` statements the connections of *proxy* carried."""
+    return sum(
+        1
+        for connection in proxy.log
+        for method, params in connection.requests
+        if method == "query" and "LIVE SELECT" in str(_sql(params)).upper()
+    )
+
+
+async def _ends_at_once(query_uuid: Any) -> bool:
+    """Whether a reader of *query_uuid* ends at once (the uuid is marked killed)."""
+    reader = SurrealDBConnectionManager.subscribe_live(query_uuid)
+    try:
+        await asyncio.wait_for(anext(reader), 1)
+    except StopAsyncIteration:
+        return True
+    except TimeoutError:
+        return False
+    finally:
+        await reader.aclose()
+    return False
+
+
+@pytest.mark.usefixtures("no_session", "fast_streams")
+class TestKillDuringReconnectE2E:
+    """AC-20, D20: a KILL made while the SDK reconnects the shared client waits for it, and one caught by the drop
+    never retires the client: the guard owns its lifecycle."""
+
+    async def test_a_stop_and_a_watch_exit_during_the_outage_keep_the_shared_client(self) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST) as (proxy, client, _refreshable):
+                await _define_live_table(client)
+                watch = _Watch(client)
+                first = await ResLiveRow.objects().watch().start()
+                second = await ResLiveRow.objects().watch().start()
+                entered, leave = asyncio.Event(), asyncio.Event()
+                block_ids: list[Any] = []
+
+                async def _block() -> None:
+                    async with ResLiveRow.objects().watch() as stream:
+                        block_ids.append(stream.live_id)
+                        entered.set()
+                        await leave.wait()
+
+                blocker = asyncio.ensure_future(_block())
+                await asyncio.wait_for(entered.wait(), 5)
+                first_id, second_id = first.live_id, second.live_id
+                proxy.refuse()
+                await watch.cut(proxy)
+
+                stopping = asyncio.ensure_future(first.stop())
+                leave.set()
+                await asyncio.sleep(0.1)  # both KILLs wait for the reconnect
+                proxy.accept()
+                await asyncio.wait_for(asyncio.gather(stopping, blocker), 10)
+                await asyncio.wait_for(watch.reconnected.wait(), 10)
+
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert not _client.is_retired(client)
+                await _moved(second, second_id)
+                await ResLiveRow(id="still", n=1).save()
+                event = await _next(second)
+                assert str(event["record"].id) == "still"
+                assert await _ends_at_once(first_id) and await _ends_at_once(block_ids[0])
+                assert await _server_lives() == [str(second.live_id)]
+                await second.stop()
+        finally:
+            await _drop_live_table()
+
+    async def test_a_kill_caught_by_the_drop_keeps_the_shared_client(self) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST) as (proxy, client, _refreshable):
+                await _define_live_table(client)
+                watch = _Watch(client)
+                first = await ResLiveRow.objects().watch().start()
+                second = await ResLiveRow.objects().watch().start()
+                first_id, second_id = first.live_id, second.live_id
+
+                async def _caught(_query_uuid: Any) -> None:
+                    # In flight when the socket goes: the SDK fails the request once its reader stopped.
+                    proxy.cut()
+                    await asyncio.wait_for(watch.reconnecting.wait(), 5)
+                    raise _sdk.ConnectionUnavailableError("the connection dropped during the request")
+
+                client.kill = _caught
+                try:
+                    await asyncio.wait_for(first.stop(), 10)
+                finally:
+                    del client.kill
+                await asyncio.wait_for(watch.reconnected.wait(), 10)
+
+                assert first.is_active is False
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert not _client.is_retired(client)
+                await _moved(second, second_id)
+                await ResLiveRow(id="kept", n=2).save()
+                assert str((await _next(second))["record"].id) == "kept"
+                assert await _ends_at_once(first_id)
+                await second.stop()
+        finally:
+            await _drop_live_table()
+
+
+@pytest.mark.usefixtures("no_session", "fast_streams")
+class TestUnstoredStreamAcrossReconnectE2E:
+    """AC-21, D19: a stream opened under ``signin(store=False)`` resubscribes on the same client after a reconnect
+    only while that client still carries the very stamp the stream started under."""
+
+    async def test_it_resubscribes_on_the_same_client_after_a_cut(self) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST) as (proxy, client, _refreshable):
+                await _define_live_table(client)
+                record = await _record_user(store=False)
+                watch = _Watch(client)
+                async with ResLiveRow.objects().live() as stream:
+                    old = stream.live_id
+                    await watch.cut(proxy)
+                    await _moved(stream, old)
+
+                    await ResLiveRow(id="mine", n=3).save()
+
+                    assert (await _next(stream)).record_id.split(":", 1)[-1] == "mine"
+                    assert await SurrealDBConnectionManager.get_client() is client
+                    assert await _client.query(client, _WHO) == [record, _EXCHANGE_ACCESS]
+        finally:
+            await _drop_live_table()
+
+    async def test_it_ends_after_the_sdk_gave_up(self) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST) as (proxy, client, _refreshable):
+                await _define_live_table(client)
+                await _record_user(store=False)
+                watch = _Watch(client)
+                async with ResLiveRow.objects().live() as stream:
+                    stream.reconnect_max_attempts = None
+                    subscribed = _live_selects(proxy)
+                    proxy.refuse()
+                    await watch.cut(proxy, until="disconnected")
+                    proxy.accept()
+
+                    with pytest.raises(SurrealDbAuthenticationError):
+                        await _next(stream, timeout=10)
+                    assert stream.is_active is False
+                    assert _live_selects(proxy) == subscribed, "resubscribed on a new client"
+        finally:
+            await _drop_live_table()
+
+    async def test_it_ends_after_another_unstored_signin_on_the_same_client(self) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST) as (proxy, client, _refreshable):
+                await _define_live_table(client)
+                await _record_user(store=False)
+                watch = _Watch(client)
+                async with ResLiveRow.objects().live() as stream:
+                    other = await _record_user(store=False)
+                    assert await SurrealDBConnectionManager.get_client() is client
+                    before = proxy.connections
+                    await watch.cut(proxy)
+
+                    with pytest.raises(SurrealDbAuthenticationError):
+                        await _next(stream, timeout=10)
+                    assert stream.is_active is False
+                    await asyncio.wait_for(watch.reconnected.wait(), 10)
+                    assert await _client.query(client, _WHO) == [other, _EXCHANGE_ACCESS]
+                    assert proxy.connections == before + 1
+                    assert await _server_lives() == []
+        finally:
+            await _drop_live_table()
