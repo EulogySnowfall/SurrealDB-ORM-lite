@@ -76,7 +76,7 @@ from typing import Any, NoReturn
 from . import _client, _sdk
 from . import cache as _cache
 from . import encoding as _encoding
-from .exceptions import SurrealDbConflictError, SurrealDbError
+from .exceptions import SurrealDbConflictError, SurrealDbConnectionError, SurrealDbError
 
 #: A ``$name`` parameter of a statement, its name in group 1, matched whole (``BufferedTransaction.add``).
 _PARAMETER = re.compile(r"\$(\w+)")
@@ -86,6 +86,13 @@ _NOT_EXECUTED_FILLER = "The query was not executed due to a failed transaction"
 #: The error ``InteractiveTransaction.commit()`` raises after a failed statement (issue #268), followed by the type
 #: name of that statement's error in parentheses (issue #278), e.g. ``(SurrealDbError)``.
 _CANCELLED_AFTER_FAILURE = "The transaction was cancelled: a statement in it failed; nothing was committed"
+
+#: The error every operation of an interactive transaction raises once its connection dropped (v0.51.0): the server
+#: rolled the transaction back with the connection, and knows it no more on the connection that came back.
+_DROPPED_DURING_TRANSACTION = (
+    "The connection dropped during the transaction; the server rolled it back and nothing of it was committed. "
+    "Run the transaction again."
+)
 
 #: Where a server's error starts quoting the query it refused (issue #278): a parse error's `` --> [line:column]``, on
 #: a line of its own, followed by an excerpt of the query.
@@ -130,6 +137,23 @@ def _as_conflict(exc: Exception) -> Exception:
     if is_conflict_error(exc):
         return SurrealDbConflictError(str(exc))
     return exc
+
+
+def _reraise(error: Exception, original: Exception) -> NoReturn:
+    """Raise *error* in place of *original*, chained to it; *original* itself unchanged (its own cause kept) when
+    they are the same object."""
+    if error is original:
+        raise original
+    raise error from original
+
+
+def _dropped_during_transaction() -> SurrealDbConnectionError:
+    """The error of an operation of an interactive transaction whose connection dropped (v0.51.0): retryable, and
+    nothing of the operation was sent or ran."""
+    error = SurrealDbConnectionError(_DROPPED_DURING_TRANSACTION)
+    error.retryable = True
+    error.may_have_run = False
+    return error
 
 
 def _error_type(server_text: str) -> type[SurrealDbError]:
@@ -653,6 +677,13 @@ class InteractiveTransaction(Transaction):
     (issue #268); its error still raises at once. ``commit()`` then cancels the transaction
     instead of committing it and raises :data:`_CANCELLED_AFTER_FAILURE`, so the transaction fails
     as a whole, as a buffered one does, even when the caller caught the statement's error.
+
+    Reconnects (v0.51.0): the server rolls a transaction back when its connection drops, and does not know it on the
+    connection that comes back. Once the shared WebSocket client the transaction began on reconnected, every operation
+    (a statement, a read, ``commit()``) raises :data:`_DROPPED_DURING_TRANSACTION` as a retryable
+    ``SurrealDbConnectionError`` (``may_have_run=False``) before anything is sent, a statement the server answered
+    after the reconnect included, and ``cancel()`` sends nothing. A ``commit()`` caught by the drop raises the
+    retryable connection error with ``may_have_run=True``: it may have committed.
     """
 
     def __init__(self, client: Any, txn_id: Any) -> None:
@@ -660,6 +691,25 @@ class InteractiveTransaction(Transaction):
         self._client = client
         self._txn_id = txn_id
         self._cancelled = False
+        #: The reconnect generation of the client when the transaction began (``None``: a client without a guard).
+        self._generation = _client.generation(client)
+
+    def _lost(self) -> bool:
+        """Whether the client reconnected since the transaction began: the server no longer knows it."""
+        return self._generation is not None and _client.generation(self._client) != self._generation
+
+    def _refuse_if_lost(self) -> None:
+        """Raise the retryable drop error, before anything is sent, once the transaction's connection reconnected."""
+        if self._lost():
+            raise _dropped_during_transaction()
+
+    def _translate(self, error: Exception) -> Exception:
+        """What an operation that failed with *error* raises: the drop error when the connection reconnected during
+        the operation (the server answered on a connection that does not know the transaction), a connection error
+        as it is, else a retryable conflict typed (:func:`_as_conflict`)."""
+        if self._lost() and not isinstance(error, SurrealDbConnectionError):
+            return _dropped_during_transaction()
+        return _as_conflict(error)
 
     @property
     def is_interactive(self) -> bool:
@@ -671,13 +721,19 @@ class InteractiveTransaction(Transaction):
         A failure is recorded before it raises: the transaction will not commit (issue #268).
         """
         payload = _encoding.encode(variables or {})
+        self._refuse_if_lost()
         _cache.reaching()  # issue #325: the statement is sent
         try:
             try:
                 raw = await _client.query_raw(self._client, statement, payload, txn_id=self._txn_id)
             except Exception as exc:
-                raise _as_conflict(exc) from exc
-            self.raise_for_status(raw)
+                _reraise(self._translate(exc), exc)
+            try:
+                self.raise_for_status(raw)
+            except SurrealDbError as refused:
+                if self._lost():
+                    raise _dropped_during_transaction() from refused
+                raise
         except BaseException as failure:
             self._note_failure(failure)
             raise
@@ -692,6 +748,7 @@ class InteractiveTransaction(Transaction):
         error as an answer (:meth:`_absorb_failure`).
         """
         payload = _encoding.encode(variables or {})
+        self._refuse_if_lost()
         _cache.reaching()  # issue #325: the statement is sent
         try:
             try:
@@ -699,7 +756,7 @@ class InteractiveTransaction(Transaction):
                     return await _client.query_at(self._client, statement, payload, index=index, txn_id=self._txn_id)
                 return await _client.query(self._client, statement, payload, txn_id=self._txn_id)
             except Exception as exc:
-                raise _as_conflict(exc) from exc
+                _reraise(self._translate(exc), exc)
         except BaseException as failure:
             self._note_failure(failure)
             raise
@@ -712,7 +769,12 @@ class InteractiveTransaction(Transaction):
                 type name of that statement's error, e.g. ``(SurrealDbError)``; the error itself is chained as the
                 cause): the transaction was cancelled, nothing was committed. ``SurrealDbConflictError`` when that
                 statement's error was a retryable conflict.
+            SurrealDbConnectionError: the connection reconnected since the transaction began (retryable, nothing
+                sent), or the commit was caught by a drop (retryable, ``may_have_run=True``: it may have committed).
         """
+        if self._lost():
+            self._forget_cache_writes()  # nothing became visible
+            raise _dropped_during_transaction()
         failure = self._first_failure()
         if failure is not None:
             from .concurrency import is_conflict_error
@@ -727,9 +789,14 @@ class InteractiveTransaction(Transaction):
             async with _cache.writing(self._cache_written()):
                 _cache.reaching()  # issue #325: from here, the commit's outcome is unknown
                 try:
-                    await self._client.commit(self._txn_id)
+                    await _client.commit(self._client, self._txn_id)
+                except SurrealDbConnectionError as lost:
+                    if lost.retryable:
+                        # The connection is gone, and the transaction with it: there is nothing left to cancel.
+                        self._cancelled = True
+                    raise
                 except Exception as exc:
-                    raise _as_conflict(exc) from exc
+                    _reraise(self._translate(exc), exc)
         finally:
             self._forget_cache_writes()
 
@@ -740,5 +807,7 @@ class InteractiveTransaction(Transaction):
         if self._cancelled:
             return
         self._cancelled = True
+        if self._lost():
+            return  # the server rolled the transaction back with the connection: nothing to send
         with contextlib.suppress(Exception):
             await self._client.cancel(self._txn_id)

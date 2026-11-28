@@ -2192,6 +2192,13 @@ class SurrealDBConnectionManager:
         (issue #278): "Transaction failed: the server refused statement 2 of 3: … (at line 1, column 7
         of the statement)" at a buffered commit, the embedded engine included.
 
+        A dropped WebSocket (v0.51.0): the server rolls an interactive transaction back with its connection. Once the
+        connection came back, every further operation of the transaction raises ``SurrealDbConnectionError``
+        (``retryable=True``, ``may_have_run=False``) before anything is sent, and leaving the block commits nothing
+        and sends no cancel: run the whole block again. A commit caught by the drop raises it with
+        ``may_have_run=True`` (it may have committed). A buffered transaction sends nothing before its commit, which
+        runs on the reconnected connection.
+
         SurrealDB has no savepoints/nested transactions; nested ``transaction()`` calls
         open INDEPENDENT transactions, not savepoints.
 
@@ -2232,6 +2239,9 @@ class SurrealDBConnectionManager:
             tx = BufferedTransaction(client)
         tx._connection_name = cls._connection_name
         tx._connection_generation = generation
+        if isinstance(tx, InteractiveTransaction):
+            # Open on its client until the block ends: a client the manager replaces is closed after it (v0.51.0).
+            _client.open_transaction(client, tx)
 
         try:
             yield tx
@@ -2260,7 +2270,10 @@ class SurrealDBConnectionManager:
             except Exception:
                 await tx.cancel()
                 raise
+            _client.close_transaction(client, tx)  # ended: the post_* handlers run after it
             await tx.fire_post_commit()
+        finally:
+            _client.close_transaction(client, tx)
 
     # ------------------------------------------------------------------
     # Authentication (v0.16.0)
@@ -4192,16 +4205,19 @@ def _spawn_retire(client: Any, reason: str) -> None:
 _reconnect_drain_timeout: float = 30.0
 
 
-async def _retire_when_idle(client: Any, reason: str) -> None:
-    """Retire *client* (``_client.retire``, not retryable, *reason*) once no ORM request is in progress on it, or
-    after :data:`_reconnect_drain_timeout`: what is still in progress then is cut."""
-    await _client.wait_idle(client, _reconnect_drain_timeout)
+async def _retire_when_idle(client: Any, reason: str, *, caller: asyncio.Task[Any] | None = None) -> None:
+    """Retire *client* (``_client.retire``, not retryable, *reason*) once no ORM request is in progress on it and
+    every interactive transaction open on it ended, those of the task *caller* excepted, or after
+    :data:`_reconnect_drain_timeout`: what is still in progress then is cut."""
+    await _client.wait_idle(client, _reconnect_drain_timeout, caller=caller)
     await _client.retire(client, reason)
 
 
 def _spawn_retire_when_idle(client: Any, reason: str) -> None:
-    """:func:`_retire_when_idle` in the background on the running loop, kept in ``_BACKGROUND`` until done."""
-    closing = asyncio.get_running_loop().create_task(_retire_when_idle(client, reason))
+    """:func:`_retire_when_idle` in the background on the running loop, kept in ``_BACKGROUND`` until done; the
+    transactions of the calling task are not waited for."""
+    caller = asyncio.current_task()
+    closing = asyncio.get_running_loop().create_task(_retire_when_idle(client, reason, caller=caller))
     _BACKGROUND.add(closing)
     closing.add_done_callback(_BACKGROUND.discard)
 

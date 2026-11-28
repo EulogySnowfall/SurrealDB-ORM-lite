@@ -92,9 +92,12 @@ __all__ = [
     "ClientState",
     "GuardOwner",
     "Undecided",
+    "close_transaction",
+    "commit",
     "connection_error",
     "create",
     "delete",
+    "generation",
     "guard",
     "in_flight",
     "insert",
@@ -102,6 +105,8 @@ __all__ = [
     "merge",
     "normalize",
     "note_identity",
+    "open_transaction",
+    "open_transactions",
     "patch",
     "query",
     "query_all",
@@ -243,6 +248,61 @@ async def refresh(client: Any, access: str, refresh_token: str) -> Any:
     shared client ever holds a refresh token. The refresh token is spent once the server answers.
     """
     return await _sdk_call(client, lambda c: c.refresh(Tokens(access=access, refresh=refresh_token)))
+
+
+# --- interactive transactions ---------------------------------------------------------------------
+
+
+async def commit(client: Any, txn_id: UUID) -> None:
+    """Commit the interactive transaction *txn_id* on *client*.
+
+    A commit caught by a drop raises the retryable ``SurrealDbConnectionError`` with ``may_have_run`` set: the server
+    may have committed it.
+    """
+    await _sdk_call(client, lambda c: c.commit(txn_id))
+
+
+#: The interactive transactions open on each client, each with the task that opened it (:func:`open_transactions`).
+_TRANSACTIONS: weakref.WeakKeyDictionary[Any, weakref.WeakKeyDictionary[Any, asyncio.Task[Any] | None]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def open_transaction(client: Any, transaction: Any, task: asyncio.Task[Any] | None = None) -> None:
+    """Register *transaction*, opened by *task* (the running task by default), as open on *client* until
+    :func:`close_transaction`. Neither is kept alive by the registration; a client or a transaction that cannot be
+    weakly referenced is not registered."""
+    opener = task if task is not None else asyncio.current_task()
+    with contextlib.suppress(TypeError):
+        _TRANSACTIONS.setdefault(client, weakref.WeakKeyDictionary())[transaction] = opener
+
+
+def close_transaction(client: Any, transaction: Any) -> None:
+    """*transaction* ended: it is no longer open on *client* (a transaction not registered is ignored)."""
+    with contextlib.suppress(TypeError):
+        registered = _TRANSACTIONS.get(client)
+        if registered is not None:
+            registered.pop(transaction, None)
+            if not registered:
+                _TRANSACTIONS.pop(client, None)
+
+
+def open_transactions(client: Any, *, excluding: asyncio.Task[Any] | None = None) -> int:
+    """How many interactive transactions are open on *client*, leaving out those *excluding* opened."""
+    try:
+        registered = _TRANSACTIONS.get(client)
+    except TypeError:
+        return 0
+    if registered is None:
+        return 0
+    return sum(1 for opener in list(registered.values()) if excluding is None or opener is not excluding)
+
+
+def generation(client: Any) -> int | None:
+    """The reconnect generation of the guarded WebSocket *client* (how many reconnects the SDK started), or ``None``
+    for a client without a guard. An interactive transaction compares it with the one it began under."""
+    state = state_of(client)
+    return state.generation if isinstance(state, _Guard) else None
 
 
 # --- queries --------------------------------------------------------------------------------------
@@ -841,11 +901,12 @@ def note_identity(client: Any, stamp: IdentityStamp, expected: str | tuple[str, 
 _IDLE_POLL = 0.02
 
 
-async def wait_idle(client: Any, timeout: float) -> None:
-    """Wait until no frontier call is in progress on *client* (:func:`in_flight`), at most *timeout* seconds."""
+async def wait_idle(client: Any, timeout: float, *, caller: asyncio.Task[Any] | None = None) -> None:
+    """Wait until no frontier call is in progress on *client* (:func:`in_flight`) and every interactive transaction
+    open on it ended (:func:`open_transactions`), but those *caller* opened, at most *timeout* seconds."""
     with contextlib.suppress(TimeoutError):
         async with asyncio.timeout(timeout):
-            while in_flight(client):
+            while in_flight(client) or open_transactions(client, excluding=caller):
                 await asyncio.sleep(_IDLE_POLL)
 
 

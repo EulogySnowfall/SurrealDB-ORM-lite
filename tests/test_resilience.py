@@ -2008,6 +2008,74 @@ class TestReplacingUnit:
 
         assert _client.is_retired(client) and client.closed
 
+    async def test_the_previous_client_waits_for_a_transaction_another_task_holds(self) -> None:
+        client, _ = _guarded()
+        opened = asyncio.Event()
+        done = asyncio.Event()
+        transaction = _FakeTransaction()
+
+        async def holder() -> None:
+            _client.open_transaction(client, transaction)
+            opened.set()
+            await done.wait()
+            _client.close_transaction(client, transaction)
+
+        holding = asyncio.ensure_future(holder())
+        await asyncio.wait_for(opened.wait(), 2)
+        retiring = asyncio.ensure_future(connection_manager._retire_when_idle(client, "replaced"))
+        await asyncio.sleep(0.1)
+        assert not _client.is_retired(client) and not client.closed
+
+        done.set()
+        await asyncio.wait_for(asyncio.gather(holding, retiring), 2)
+
+        assert _client.is_retired(client) and client.closed
+
+    async def test_a_transaction_of_the_calling_task_is_not_waited_for(self) -> None:
+        client, _ = _guarded()
+        transaction = _FakeTransaction()
+        _client.open_transaction(client, transaction)
+        try:
+            await asyncio.wait_for(connection_manager._retire_when_idle(client, "replaced", caller=asyncio.current_task()), 2)
+        finally:
+            _client.close_transaction(client, transaction)
+
+        assert _client.is_retired(client) and client.closed
+
+    async def test_a_background_retirement_does_not_wait_for_the_spawning_task_s_transaction(self) -> None:
+        client, _ = _guarded()
+        transaction = _FakeTransaction()
+        _client.open_transaction(client, transaction)
+        try:
+            connection_manager._spawn_retire_when_idle(client, "replaced")
+            async with asyncio.timeout(2):
+                while not client.closed:
+                    await asyncio.sleep(0.01)
+        finally:
+            _client.close_transaction(client, transaction)
+
+        assert _client.is_retired(client)
+
+    async def test_an_open_transaction_is_cut_after_the_drain_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(connection_manager, "_reconnect_drain_timeout", 0.05)
+        client, _ = _guarded()
+        transaction = _FakeTransaction()
+
+        async def holder() -> None:
+            _client.open_transaction(client, transaction)
+
+        await asyncio.ensure_future(holder())  # opened by another task, never closed
+        try:
+            await asyncio.wait_for(connection_manager._retire_when_idle(client, "replaced"), 2)
+        finally:
+            _client.close_transaction(client, transaction)
+
+        assert _client.is_retired(client) and client.closed
+
+
+class _FakeTransaction:
+    """Stands for an interactive transaction registered on a client (only its identity is used)."""
+
 
 # ==================== invalidate() replaces the client (E2E) ====================
 
