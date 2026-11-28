@@ -31,6 +31,7 @@ from surrealdb import ReconnectOptions
 
 import surreal_orm_lite
 from surreal_orm_lite import (
+    BaseSurrealModel,
     ConnectionConfig,
     ReconnectPolicy,
     SurrealDBConnectionManager,
@@ -2339,6 +2340,119 @@ class TestReconnectE2E:
             fresh = await SurrealDBConnectionManager.get_client()
             assert fresh is not client
             assert await _client.query(fresh, "RETURN session::ns();") == "res_other_ns"
+
+
+#: The table of the in-flight tests: each ``CREATE`` on it takes half a second (a ``sleep`` in an event).
+_IN_FLIGHT_TABLE = "ResInFlight"
+#: A request that is still running when the test cuts the connection.
+_SLOW = "RETURN sleep(500ms);"
+#: How many slow queries and how many creates are in flight at the cut.
+_IN_FLIGHT_EACH = 10
+
+
+class ResInFlight(BaseSurrealModel):
+    id: str
+    n: int = 0
+
+
+@contextlib.asynccontextmanager
+async def _in_flight_server(reconnect: ReconnectPolicy) -> AsyncIterator[tuple[CuttableProxy, Any]]:
+    """The default connection, as root, through a proxy, with :data:`_IN_FLIGHT_TABLE` defined: the proxy and this
+    loop's shared client. The table is removed afterwards, through a direct connection."""
+    async with CuttableProxy() as proxy:
+        SurrealDBConnectionManager.set_connection(
+            url=proxy.url(), user="root", password="root", namespace="ns", database="db", reconnect=reconnect
+        )
+        client = await SurrealDBConnectionManager.get_client()
+        try:
+            await _client.query(
+                client,
+                f"REMOVE TABLE IF EXISTS {_IN_FLIGHT_TABLE}; DEFINE TABLE {_IN_FLIGHT_TABLE} SCHEMALESS;"
+                f" DEFINE EVENT slow ON TABLE {_IN_FLIGHT_TABLE} WHEN $event = 'CREATE' THEN {{ sleep(500ms) }};",
+            )
+            yield proxy, client
+        finally:
+            await SurrealDBConnectionManager.unset_connection()
+            proxy.accept()
+            async with orm_client(_IN_FLIGHT_TABLE):
+                pass
+            await SurrealDBConnectionManager.unset_connection()
+
+
+async def _sent(log: Any, start: int, count: int) -> None:
+    """Wait until the connection of *log* carried *count* requests after its first *start* ones."""
+    async with asyncio.timeout(10):
+        while len(log.requests) - start < count:
+            await asyncio.sleep(0.005)
+
+
+@pytest.mark.usefixtures("no_session")
+class TestInFlightE2E:
+    """AC-2: the requests in flight when a WebSocket drops either succeed or raise a retryable connection error that
+    says they may have run; none is sent again. A request that never reached the transport says it did not run."""
+
+    async def test_requests_caught_by_a_drop_may_have_run_and_none_is_sent_twice(self) -> None:
+        async with _in_flight_server(_FAST) as (proxy, client):
+            watch = _Watch(client)
+            log = proxy.log[-1]
+            start = len(log.requests)
+            ids = [f"row{index}" for index in range(_IN_FLIGHT_EACH)]
+            calls = [asyncio.ensure_future(_client.query(client, _SLOW)) for _ in range(_IN_FLIGHT_EACH)]
+            calls += [asyncio.ensure_future(ResInFlight(id=row, n=index).save()) for index, row in enumerate(ids)]
+            await _sent(log, start, len(calls))
+
+            await watch.cut(proxy)
+            outcomes = await asyncio.wait_for(asyncio.gather(*calls, return_exceptions=True), 15)
+
+            failed = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+            assert all(isinstance(outcome, SurrealDbConnectionError) for outcome in failed), failed
+            assert all(outcome.retryable is True and outcome.may_have_run is True for outcome in failed), failed
+            # The slow queries cannot have answered before the cut.
+            assert all(isinstance(outcome, SurrealDbConnectionError) for outcome in outcomes[:_IN_FLIGHT_EACH])
+            await asyncio.wait_for(watch.reconnected.wait(), 10)
+            sent = [request_id for connection in proxy.log for request_id in connection.ids]
+            assert None not in sent
+            assert len(sent) == len(set(sent)), "a request was sent twice"
+            assert await SurrealDBConnectionManager.get_client() is client
+            # The creates the server started before the cut are over once a longer sleep, started after it, is.
+            await _client.query(client, "RETURN sleep(600ms);")
+            rows = await _client.query(client, f"SELECT VALUE record::id(id) FROM {_IN_FLIGHT_TABLE};")
+            assert len(rows) == len(set(rows)) and set(rows) <= set(ids)
+            saved = {
+                row
+                for row, outcome in zip(ids, outcomes[_IN_FLIGHT_EACH:], strict=True)
+                if not isinstance(outcome, BaseException)
+            }
+            assert saved <= set(rows)
+
+    async def test_a_request_refused_by_a_client_that_gave_up_did_not_run(self) -> None:
+        async with _in_flight_server(_FAST) as (proxy, client):
+            watch = _Watch(client)
+            proxy.refuse()
+            before = await watch.cut(proxy, until="disconnected")
+
+            with pytest.raises(SurrealDbConnectionError) as caught:
+                await asyncio.wait_for(_client.query(client, _SLOW), 10)
+
+            assert caught.value.retryable is True and caught.value.may_have_run is False
+            assert proxy.connections == before
+            assert all(_SLOW not in [_sql(params) for _method, params in connection.requests] for connection in proxy.log)
+
+    async def test_a_request_that_timed_out_waiting_for_the_reconnect_did_not_run(self) -> None:
+        async with _in_flight_server(ReconnectPolicy(attempts=None, delay=0.2, max_delay=0.2)) as (proxy, client):
+            watch = _Watch(client)
+            proxy.refuse()
+            before = await watch.cut(proxy)
+
+            with client.timeout(0.3), pytest.raises(SurrealDbConnectionError) as caught:
+                await asyncio.wait_for(_client.query(client, _SLOW), 10)
+
+            assert caught.value.retryable is False and caught.value.may_have_run is False
+            assert proxy.connections == before
+            proxy.accept()
+            await asyncio.wait_for(watch.reconnected.wait(), 10)
+            assert await asyncio.wait_for(_client.query(client, "RETURN 7;"), 10) == 7
+            assert all(_SLOW not in [_sql(params) for _method, params in connection.requests] for connection in proxy.log)
 
 
 @pytest.mark.usefixtures("no_session")

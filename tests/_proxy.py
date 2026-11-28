@@ -9,7 +9,8 @@ between the ORM and the server on a random local port instead:
 * :meth:`refuse` makes new connections fail at once, as an unreachable server does, until
   :meth:`accept` lets them through again;
 * :attr:`log` (v0.50.0) holds, per connection it carried, the RPC requests the client sent — method and parameters,
-  read off the WebSocket frames — so a test can see under which identity each connection worked.
+  read off the WebSocket frames — so a test can see under which identity each connection worked; their request ids
+  too (v0.51.0), so a test can see that no request was sent twice.
 
 It runs on the test's own event loop, so it must be started and closed inside the test body.
 """
@@ -26,7 +27,8 @@ from surreal_orm_lite._sdk import cbor_decode
 
 
 class _RequestLog:
-    """The RPC requests of one client→server WebSocket stream: ``(method, params)`` in the order they were sent.
+    """The RPC requests of one client→server WebSocket stream: ``(method, params)`` in the order they were sent, and
+    their request ids in :attr:`ids` (same order; ``None`` for a message that does not decode).
 
     Fed the raw bytes the client wrote: the HTTP upgrade request first, then client frames (always masked, possibly
     fragmented, possibly ``permessage-deflate`` compressed — RSV1 on the first frame). Each complete data message is
@@ -35,6 +37,7 @@ class _RequestLog:
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, Any]] = []
+        self.ids: list[Any] = []
         self._buffer = b""
         self._upgraded = False
         self._message = b""
@@ -92,9 +95,13 @@ class _RequestLog:
             if self._compressed:
                 message = self._inflater.decompress(message + b"\x00\x00\xff\xff")
             request = cbor_decode(message)
-            self.requests.append((str(request["method"]), request.get("params")))
+            entry = (str(request["method"]), request.get("params"))
         except Exception:
             self.requests.append(("?", None))
+            self.ids.append(None)
+            return
+        self.requests.append(entry)
+        self.ids.append(request.get("id"))
 
 
 class CuttableProxy:
