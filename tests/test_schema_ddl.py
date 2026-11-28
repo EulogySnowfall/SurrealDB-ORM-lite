@@ -2734,6 +2734,7 @@ class TestDdlPermissionsE2E:
                     await SurrealDBConnectionManager.remove_event("ev_audit", "ev_person")
             finally:
                 await SurrealDBConnectionManager.invalidate()
+            client = await SurrealDBConnectionManager.get_client()  # invalidate() replaced it (v0.51.0)
             assert await _events_info(client, "ev_person") == {}
         removal = "REMOVE EVENT IF EXISTS `ev_audit` ON `ev_person`;"
         first = EvPerson.get_events()[0].name
@@ -2763,6 +2764,7 @@ class TestDdlPermissionsE2E:
                     await SurrealDBConnectionManager.remove_function(_GREET)
             finally:
                 await SurrealDBConnectionManager.invalidate()
+            client = await SurrealDBConnectionManager.get_client()  # invalidate() replaced it (v0.51.0)
             assert "ev_greet" not in (await _client.query(client, "INFO FOR DB;", {}))["functions"]
         refusals = [
             (

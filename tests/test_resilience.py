@@ -16,8 +16,10 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import gc
 import json
 import threading
+import weakref
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
@@ -1212,9 +1214,9 @@ def _clients_built(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     built: list[str] = []
     build = connection_manager._new_sdk_client
 
-    def counting(url: str, *, embedded: bool) -> Any:
+    def counting(url: str, *, embedded: bool, **options: Any) -> Any:
         built.append(url)
-        return build(url, embedded=embedded)
+        return build(url, embedded=embedded, **options)
 
     monkeypatch.setattr(connection_manager, "_new_sdk_client", counting)
     return built
@@ -1298,3 +1300,448 @@ class TestSigninExchangeE2E:
                 assert _sdk_refresh_token(client) is None
                 with pytest.raises(SurrealDbAuthenticationError):
                     await SurrealDBConnectionManager.signin(access=_EXCHANGE_ACCESS, refresh=tokens.refresh)
+
+
+# ==================== The guard of a shared WebSocket client (unit) ====================
+
+
+#: The refusal text the guard of these tests installs.
+_DROPPED = "This test connection dropped."
+
+
+class _ScriptedWs(_sdk.SdkAsyncWsConnection):  # type: ignore[misc, valid-type]
+    """A real SDK WebSocket client whose ``connect()`` is scripted and opens nothing; ``_request`` records what would
+    be sent."""
+
+    def __init__(self) -> None:
+        super().__init__(_UNREACHABLE, reconnect=False, streaming=False, renew_access=False, timeout=None)
+        self.connects = 0
+        #: What happens during the next calls of the original connect(), one per call.
+        self.during_connect: list[Any] = []
+        self.sent: list[Any] = []
+        self.closed = False
+
+    async def connect(self, url: str | None = None) -> None:
+        self.connects += 1
+        if self.during_connect:
+            self.during_connect.pop(0)()
+        await asyncio.sleep(0)
+
+    async def _request(self, message: Any, process: str, bypass: bool = False) -> dict[str, Any]:
+        self.sent.append(message)
+        return {"result": [{"status": "OK", "result": 1, "time": "1ms"}]}
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _guarded(*, sdk_reconnect: bool = False) -> tuple[_ScriptedWs, Any]:
+    """A scripted client with the manager's guard, connected."""
+    client = _ScriptedWs()
+    state = _client.guard(client, sdk_reconnect=sdk_reconnect, epoch=7, dropped=_DROPPED)
+    assert state is not None
+    client._set_status("connected", "3.3.5")
+    return client, state
+
+
+class TestGateUnit:
+    """AC-23 (drop bullets): a shared WebSocket client whose connection will not be replayed refuses every request
+    from the moment its reader stops, including a request that was already inside ``connect()``."""
+
+    def test_a_drop_refuses_the_client_in_the_event_itself(self) -> None:
+        client, state = _guarded()
+
+        client._set_status("disconnected")  # what the SDK emits when the reader stops and nothing replays
+
+        assert _client.is_retired(client)
+        assert state.drops == 1
+
+    async def test_a_request_after_a_drop_raises_the_retryable_drop_error_and_sends_nothing(self) -> None:
+        client, _ = _guarded()
+        client._set_status("disconnected")
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client.query(client, "RETURN 1;")
+
+        assert str(caught.value) == _DROPPED
+        assert caught.value.retryable is True
+        assert caught.value.may_have_run is False
+        assert client.connects == 0 and client.sent == []
+
+    async def test_a_request_inside_connect_at_a_drop_is_refused_before_anything_is_sent(self) -> None:
+        client, _ = _guarded()
+        client.during_connect.append(lambda: client._set_status("disconnected"))
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client.query(client, "RETURN 1;")
+
+        assert str(caught.value) == _DROPPED
+        assert caught.value.retryable is True
+        assert caught.value.may_have_run is False
+        assert client.connects == 1, "the original connect() is not called a second time"
+        assert client.sent == []
+
+    async def test_a_request_without_a_drop_is_let_through(self) -> None:
+        client, state = _guarded()
+
+        assert await _client.query(client, "RETURN 1;") == 1
+
+        assert client.connects == 1 and len(client.sent) == 1
+        assert state.drops == 0 and not _client.is_retired(client)
+
+    async def test_a_deliberate_retirement_keeps_its_reason(self) -> None:
+        client, _ = _guarded()
+        _client.refuse(client, "closed on purpose")
+
+        client._set_status("disconnected")
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await client.connect()
+        assert str(caught.value) == "closed on purpose"
+        assert caught.value.retryable is False
+
+    def test_with_the_sdk_reconnect_a_drop_it_replays_refuses_nothing(self) -> None:
+        client, state = _guarded(sdk_reconnect=True)
+
+        client._set_status("reconnecting")
+        client._set_status("connected", "3.3.5")
+
+        assert not _client.is_retired(client)
+        assert (state.drops, state.generation) == (1, 1)
+
+    def test_with_the_sdk_reconnect_a_reconnect_given_up_refuses_the_client(self) -> None:
+        client, state = _guarded(sdk_reconnect=True)
+
+        client._set_status("reconnecting")
+        client._set_status("disconnected")
+
+        assert _client.is_retired(client)
+        assert (state.drops, state.generation) == (2, 1)
+
+    def test_with_the_sdk_reconnect_a_close_refuses_nothing(self) -> None:
+        """A close the ORM did not make is not a drop the guard must refuse for (the ORM retires its own)."""
+        client, _ = _guarded(sdk_reconnect=True)
+
+        client._set_status("disconnected")
+
+        assert not _client.is_retired(client)
+
+    async def test_a_reconnect_during_connect_makes_the_request_wait_for_it_again(self) -> None:
+        client, state = _guarded(sdk_reconnect=True)
+        client.during_connect.append(lambda: client._set_status("reconnecting"))
+
+        await client.connect()
+
+        assert client.connects == 2, "the request waits for the reconnect before it is let through"
+        assert state.drops == 1
+
+    def test_the_observers_see_each_event_after_the_guard_handled_it(self) -> None:
+        client, state = _guarded()
+        seen: list[tuple[str, bool]] = []
+        state.observers.append(lambda event: seen.append((event, _client.is_retired(client))))
+        state.observers.append(lambda event: 1 / 0)  # an observer that raises breaks nothing
+
+        client._set_status("disconnected")
+
+        assert seen == [("disconnected", True)]
+
+    def test_the_guard_does_not_keep_its_client_alive(self) -> None:
+        client, state = _guarded()
+        held = weakref.ref(client)
+
+        del client
+        gc.collect()
+
+        assert held() is None
+        assert state._client() is None
+
+    def test_only_an_sdk_websocket_client_gets_a_guard(self) -> None:
+        http = _sdk.AsyncSurreal("http://127.0.0.1:9", reconnect=False, renew_access=False, timeout=1.0)
+        for other in (object(), _OpenedLike(), http):
+            assert _client.guard(other, sdk_reconnect=False, epoch=0, dropped=_DROPPED) is None
+            assert "_orm_guard" not in getattr(other, "__dict__", {})
+        state = _client.track(http, epoch=4)
+        assert state is not None and _client.state_of(http) is state and state.epoch == 4
+        assert _client.track(_ScriptedWs(), epoch=0) is None
+        assert _client.state_of(object()) is None
+
+
+class _OpenedLike:
+    """An object with the shape of a client and nothing of the SDK's."""
+
+    async def connect(self, url: str | None = None) -> None:
+        pass
+
+
+class TestClientStateUnit:
+    """The manager records on a shared client's state what it put on the client, when it stamps it."""
+
+    def test_a_configured_stamp_expects_the_configured_user(self, unset_default: None) -> None:
+        SurrealDBConnectionManager.set_connection(_UNREACHABLE, "owner", "pw", "ns", "db")
+        client, state = _guarded()
+
+        SurrealDBConnectionManager._stamp_identity(client, replayable=True, kind="configured")
+
+        assert state.kind == "configured"
+        assert state.stamp == SurrealDBConnectionManager._identity_of(client)
+        assert state.expected == ("configured", "owner")
+        assert state.epoch == 7
+
+    def test_a_session_stamp_expects_the_identity_key_of_its_token(self, unset_default: None) -> None:
+        SurrealDBConnectionManager.set_connection(_UNREACHABLE, "owner", "pw", "ns", "db")
+        client, state = _guarded()
+        token = _record_token()
+
+        SurrealDBConnectionManager._stamp_identity(client, replayable=False, kind="unstored", access=token)
+
+        assert state.kind == "unstored"
+        assert state.expected == resilience.key_hash(resilience.identity_key(token))
+        assert token not in repr(vars(state)), "the state keeps a hash, never the token"
+
+
+class TestReplacingUnit:
+    """``_connect_for_loop(replacing=)``: an open that fails leaves the client it was to replace cached; the
+    previous client of an invalidate() or a replacement is closed once idle."""
+
+    async def test_a_failed_open_leaves_the_replaced_client_cached(
+        self, monkeypatch: pytest.MonkeyPatch, unset_default: None
+    ) -> None:
+        SurrealDBConnectionManager.set_connection(_UNREACHABLE, "root", "root", "ns", "db")
+        default = default_connection_class()
+        clients = vars(default)[_P + "clients"]
+        loop = asyncio.get_running_loop()
+        kept, _ = _guarded()
+        clients[loop] = kept
+
+        async def refused(**_: Any) -> Any:
+            raise SurrealDbConnectionError("Can't connect to the database.")
+
+        monkeypatch.setattr(default, "_open_client", refused)
+        with pytest.raises(SurrealDbConnectionError):
+            await default._connect_for_loop(loop, replacing=kept)
+
+        assert clients.get(loop) is kept and not _client.is_retired(kept)
+
+        with pytest.raises(SurrealDbConnectionError):
+            await default._connect_for_loop(loop)
+        assert loop not in clients and _client.is_retired(kept), "without replacing, the stale client is retired"
+
+    async def test_the_previous_client_is_retired_once_idle(self) -> None:
+        client, _ = _guarded()
+        _client._count(client, 1)  # a request in progress
+        retiring = asyncio.ensure_future(connection_manager._retire_when_idle(client, "replaced"))
+        await asyncio.sleep(0.1)
+        assert not _client.is_retired(client) and not client.closed
+
+        _client._count(client, -1)
+        await asyncio.wait_for(retiring, 2)
+
+        assert _client.is_retired(client) and client.closed
+
+    async def test_the_previous_client_is_retired_after_the_drain_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(connection_manager, "_reconnect_drain_timeout", 0.05)
+        client, _ = _guarded()
+        _client._count(client, 1)
+        try:
+            await asyncio.wait_for(connection_manager._retire_when_idle(client, "replaced"), 2)
+        finally:
+            _client._count(client, -1)
+
+        assert _client.is_retired(client) and client.closed
+
+
+# ==================== invalidate() replaces the client (E2E) ====================
+
+
+async def _signup_stored() -> AuthTokens:
+    """A new record user of the exchange access method, signed up with ``store=True``."""
+    email = f"{uuid4().hex}@example.test"
+    return await SurrealDBConnectionManager.signup(
+        access=_EXCHANGE_ACCESS, variables={"email": email, "pass": _EXCHANGE_PASSWORD}
+    )
+
+
+async def _refused_by_invalidate(client: Any) -> None:
+    """*client* refuses a request with the not-retryable closed text of ``invalidate()``."""
+    with pytest.raises(SurrealDbConnectionError) as caught:
+        await _client.query(client, "RETURN 1;")
+    assert str(caught.value) == connection_manager._closed_text("invalidate()")
+    assert caught.value.retryable is False
+
+
+@pytest.mark.usefixtures("no_session")
+class TestInvalidateE2E:
+    """``invalidate()`` on a server URL gives this event loop a new client at the configured identity; the previous
+    one refuses every request (AC-6, AC-29)."""
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_invalidate_publishes_a_new_client_at_the_configured_identity(self, scheme: str) -> None:
+        async with _exchange_server(scheme) as (_proxy, client, _refreshable):
+            await _signup_stored()
+            events = _auth_events()
+
+            await SurrealDBConnectionManager.invalidate()
+
+            fresh = await SurrealDBConnectionManager.get_client()
+            assert fresh is not client
+            assert SurrealDBConnectionManager.get_session_token() is None
+            assert events == [None]
+            assert await _client.query(fresh, "RETURN [$auth.id, session::ns(), session::db()];") == [None, "ns", "db"]
+            if scheme == "ws":
+                # An HTTP client holds no socket and is not refused (documented).
+                await _refused_by_invalidate(client)
+
+    async def test_an_interactive_transaction_on_the_previous_client_fails_at_its_next_statement(self) -> None:
+        async with _exchange_server("ws") as (_proxy, client, _refreshable):
+            if not client.is_feature_supported(_sdk.Features.TRANSACTIONS):
+                pytest.skip("interactive transactions need SurrealDB 3.x or 4.x")
+            transaction = SurrealDBConnectionManager.transaction()
+            tx = await transaction.__aenter__()
+            try:
+                assert tx.is_interactive
+                await tx.add("RETURN 1;")
+
+                await SurrealDBConnectionManager.invalidate()
+
+                with pytest.raises(SurrealDbConnectionError) as caught:
+                    await tx.add("RETURN 2;")
+                assert caught.value.retryable is False
+            finally:
+                with contextlib.suppress(Exception):
+                    await transaction.__aexit__(None, None, None)
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_a_wrong_configured_password_still_fails_the_open(self, scheme: str) -> None:
+        async with CuttableProxy() as proxy:
+            SurrealDBConnectionManager.set_connection(proxy.url(scheme), "root", "not-the-password", "ns", "db")
+            try:
+                with pytest.raises(SurrealDbConnectionError) as caught:
+                    await SurrealDBConnectionManager.get_client()
+            finally:
+                await SurrealDBConnectionManager.unset_connection()
+
+        assert str(caught.value) == "Can't connect to the database."
+        assert caught.value.retryable is False
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_invalidate_with_the_configured_credentials_refused_raises_an_authentication_error(self, scheme: str) -> None:
+        """AC-29: the v0.50.0 class, the open's error as the cause; the next call opens a client once it is fixed."""
+        async with _exchange_server(scheme) as (_proxy, client, _refreshable):
+            await _signup_stored()
+            await SurrealDBConnectionManager.set_password("not-the-password")
+
+            with pytest.raises(SurrealDbAuthenticationError) as caught:
+                await SurrealDBConnectionManager.invalidate()
+
+            assert str(caught.value).startswith("Authentication failed during invalidate (restoring the configured identity)")
+            assert isinstance(caught.value.__cause__, SurrealDbConnectionError)
+            assert caught.value.__cause__.retryable is False
+            assert SurrealDBConnectionManager.get_session_token() is None
+            if scheme == "ws":
+                await _refused_by_invalidate(client)
+
+            await SurrealDBConnectionManager.set_password("root")
+            fresh = await SurrealDBConnectionManager.get_client()
+            assert fresh is not client
+            assert await _client.query(fresh, "RETURN [$auth.id, session::ns()];") == [None, "ns"]
+
+    async def test_invalidate_with_the_server_unreachable_raises_an_authentication_error(self) -> None:
+        """AC-29: a transport failure of the new client's open is an authentication error of invalidate() too."""
+        async with _exchange_server("ws") as (proxy, client, _refreshable):
+            await _signup_stored()
+            proxy.refuse()
+
+            with pytest.raises(SurrealDbAuthenticationError) as caught:
+                await SurrealDBConnectionManager.invalidate()
+
+            assert isinstance(caught.value.__cause__, SurrealDbConnectionError)
+            assert SurrealDBConnectionManager.get_session_token() is None
+            await _refused_by_invalidate(client)
+
+            proxy.accept()
+            fresh = await SurrealDBConnectionManager.get_client()
+            assert fresh is not client
+            assert await _client.query(fresh, "RETURN [$auth.id, session::ns()];") == [None, "ns"]
+
+    def test_the_documented_exception_class_is_kept(self) -> None:
+        """The v0.50.0 sentence holds: an ``except SurrealDbAuthenticationError`` catches every failure."""
+        doc = SurrealDBConnectionManager.invalidate.__doc__ or ""
+        assert ":raises SurrealDbAuthenticationError: if the server refuses either step." in doc
+        assert "``__cause__``" in doc
+
+
+# ==================== Renewal of the configured identity (E1, expiry) ====================
+
+
+_E1_USER = "res_e1_owner"
+_E1_PASSWORD = "e1-passphrase"
+_E1_TABLE = "res_e1_row"
+
+
+class TestConfiguredRenewalExpiryE2E:
+    """AC-6 (E1): the configured identity is renewed before its token expires, also after ``invalidate()``; with
+    ``renew_access=False`` an HTTP request after the token's duration fails as in v0.50.0 and nothing runs."""
+
+    async def test_the_configured_identity_keeps_working_after_its_token_duration(self) -> None:
+        manager = SurrealDBConnectionManager
+        async with orm_client(_EXCHANGE_TABLE, _E1_TABLE) as root:
+            await _client.query(root, f"REMOVE USER IF EXISTS {_E1_USER} ON ROOT;")
+            await _client.query(
+                root,
+                f"DEFINE USER {_E1_USER} ON ROOT PASSWORD '{_E1_PASSWORD}' ROLES OWNER DURATION FOR TOKEN 2s, FOR SESSION 1h;",
+            )
+            await _client.query(root, f"DEFINE TABLE {_EXCHANGE_TABLE} SCHEMALESS PERMISSIONS FULL;")
+            await _define_exchange_access(root)
+            try:
+                async with CuttableProxy() as proxy:
+                    for name, scheme, renew in (("e1_http", "http", True), ("e1_ws", "ws", True), ("e1_fixed", "http", False)):
+                        manager.add_connection(
+                            name,
+                            url=proxy.url(scheme),
+                            user=_E1_USER,
+                            password=_E1_PASSWORD,
+                            namespace="ns",
+                            database="db",
+                            renew_access=renew,
+                        )
+                    for name in ("e1_http", "e1_ws"):
+                        async with manager.using(name):
+                            await _signup_stored()
+                            await manager.invalidate()
+                    async with manager.using("e1_fixed"):
+                        fixed = await manager.get_client()
+                        assert await _client.query(fixed, "RETURN $token.ID;") == _E1_USER
+
+                    await asyncio.sleep(5.0)  # a 2 s token: expired for 3 s at least
+
+                    async with manager.using("e1_http"):
+                        await _client.create(await manager.get_client(), _sdk.RecordID(_E1_TABLE, "http"), {})
+                    async with manager.using("e1_ws"):
+                        before = await manager.get_client()
+                        proxy.cut()
+                        await _wait_refused(before)
+                        after = await manager.get_client()
+                        assert await _client.query(after, "RETURN [$auth.id, $token.ID, session::ns()];") == [
+                            None,
+                            _E1_USER,
+                            "ns",
+                        ]
+                    async with manager.using("e1_fixed"):
+                        with pytest.raises(SurrealDbConnectionError) as caught:
+                            await _client.create(fixed, _sdk.RecordID(_E1_TABLE, "fixed"), {})
+                        assert caught.value.retryable is False
+
+                rows = await _client.query(root, f"SELECT VALUE record::id(id) FROM {_E1_TABLE};")
+                assert rows == ["http"], "the renewed request ran once; the refused one did not run"
+            finally:
+                with contextlib.suppress(Exception):
+                    await _client.query(root, f"REMOVE USER IF EXISTS {_E1_USER} ON ROOT;")
+                with contextlib.suppress(Exception):
+                    await _client.query(root, f"REMOVE ACCESS IF EXISTS {_EXCHANGE_ACCESS} ON DATABASE;")
+
+
+async def _wait_refused(client: Any, timeout: float = 5.0) -> None:
+    """Until *client* refuses its requests (its connection dropped)."""
+    async with asyncio.timeout(timeout):
+        while not _client.is_retired(client):
+            await asyncio.sleep(0.005)

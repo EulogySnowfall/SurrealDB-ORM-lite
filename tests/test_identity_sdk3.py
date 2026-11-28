@@ -1,15 +1,17 @@
 """SDK 3.0 (v0.50.0): no request of the ORM's ever runs under an identity nobody chose — client part.
 
-SDK 3.0's WebSocket client opens a new socket for any request made once its socket is gone, and that socket is
-anonymous: the ORM signs in itself and never hands the SDK credentials (measured, M26). A client the ORM no longer
+SDK 3.0's WebSocket client opens a new socket for any request made once its socket is gone, and that socket carries
+none of the session the ORM set up (measured, M26). A client the ORM no longer
 serves — dropped, closed by ``close_connection()``, of a connection's previous settings — is **retired**: it refuses
 every request with a ``SurrealDbConnectionError`` and opens no socket: retryable after a drop (the ORM carries on with a
 new client), not retryable after a deliberate retirement (``close_connection()``, new settings, a closed loop). That holds for every holder of
 the client: a ``get_client()`` result the application kept, an interactive transaction begun before the drop, a live
 stream started on it.
 
-The SDK's token renewal is off on the ORM's clients: the SDK would spend the refresh token the ORM stored (they are
-single use), and the application's ``signin(refresh=…)`` would then fail.
+v0.50.0 turned the SDK's token renewal off on the ORM's clients: the SDK would have spent the refresh token the ORM
+stored (they are single use). v0.51.0 signs the configured user in through the SDK (``auth=``) and lets it renew that
+identity; no shared client holds a refresh token any more (the sign-in exchange), which the pins of the SDK's token
+handling below hold.
 
 E2E tests run through :class:`tests._proxy.CuttableProxy`, whose connection count shows whether a client opened a
 socket. Nothing here is version-gated except the 3.x/4.x features (interactive transactions, refresh tokens), which
@@ -32,7 +34,7 @@ from typing import Any
 import pytest
 
 from surreal_orm_lite import SurrealDBConnectionManager, _client
-from surreal_orm_lite._sdk import AsyncSurreal, Features, SdkAsyncWsConnection
+from surreal_orm_lite._sdk import AsyncSurreal, Features, SdkAsyncHttpConnection, SdkAsyncWsConnection
 from surreal_orm_lite.exceptions import SurrealDbAuthenticationError, SurrealDbConnectionError
 from surreal_orm_lite.live import is_connection_failure, is_dead
 from tests._proxy import CuttableProxy, _RequestLog
@@ -177,6 +179,37 @@ class TestSdkTokenLayout:
             assert client._renewal is not None, _TOKEN_HANDLING_CHANGED
         finally:
             client._cancel_renewal()
+
+
+def _self_call_lines(klass: type, method: str) -> dict[str, list[int]]:
+    """The source lines of each ``self.<name>(…)`` call in *klass*'s *method*, by name."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(getattr(klass, method))))
+    lines: dict[str, list[int]] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+        ):
+            lines.setdefault(node.func.attr, []).append(node.lineno)
+    return lines
+
+
+class TestSdkProviderLayout:
+    """What the configured identity's sign-in through ``auth=`` (v0.51.0) relies on in the SDK: a token the ORM gives
+    a client becomes the client's chosen identity only once the server accepted it, and an HTTP client's first
+    request (the ORM's ``use()``) is the one that signs it in."""
+
+    @pytest.mark.parametrize("klass", [SdkAsyncWsConnection, SdkAsyncHttpConnection], ids=["ws", "http"])
+    def test_authenticate_notes_the_chosen_identity_after_the_server_answered(self, klass: type) -> None:
+        lines = _self_call_lines(klass, "authenticate")
+        assert lines.get("_send") and lines.get("_note_chosen_auth"), _TOKEN_HANDLING_CHANGED
+        assert max(lines["_send"]) < min(lines["_note_chosen_auth"]), _TOKEN_HANDLING_CHANGED
+
+    def test_an_http_use_is_sent_like_any_request(self) -> None:
+        assert "_send" in SdkAsyncHttpConnection.use.__code__.co_names, _TOKEN_HANDLING_CHANGED
+        assert "_authorise" in SdkAsyncHttpConnection._send.__code__.co_names, _TOKEN_HANDLING_CHANGED
 
 
 # ==================== retire() ====================

@@ -2936,8 +2936,16 @@ class TestConcurrentBindEmbeddedE2E:
             calls = _record_calls(monkeypatch, "signin", "signup", "authenticate", "invalidate", "use")
             urls = _count_constructions(monkeypatch, refuse_servers=True)
             monkeypatch.setattr(SurrealDBConnectionManager, "_embedded_guard", switching_guard)
-            with pytest.raises(SurrealDbConnectionError, match="Can't connect to the database"):
+            with pytest.raises((SurrealDbConnectionError, SurrealDbAuthenticationError)) as caught:
                 await calls_by_method[method]()
+            if method == "invalidate":
+                # v0.51.0: invalidate() on a server opens a new client; its failure is the cause (spec §5.6).
+                assert type(caught.value) is SurrealDbAuthenticationError
+                assert isinstance(caught.value.__cause__, SurrealDbConnectionError)
+                assert str(caught.value.__cause__) == "Can't connect to the database."
+            else:
+                assert type(caught.value) is SurrealDbConnectionError
+                assert "Can't connect to the database" in str(caught.value)
             assert urls == ["ws://127.0.0.1:1/rpc"]
             assert _calls_of(calls, client) == []
 

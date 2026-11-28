@@ -1118,7 +1118,7 @@ class TestOpenClientFailuresE2E:
             async def connect(self, url: str) -> None:
                 pass
 
-            async def signin(self, payload: Any) -> None:
+            async def use(self, namespace: str, database: str) -> None:
                 await asyncio.sleep(10)
 
             async def close(self) -> None:

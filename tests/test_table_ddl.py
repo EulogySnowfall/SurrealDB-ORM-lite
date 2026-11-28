@@ -5052,6 +5052,7 @@ class TestTablePermissionsE2E:
                 assert _sent(calls) == [_INFO]
             finally:
                 await SurrealDBConnectionManager.invalidate()
+            client = await SurrealDBConnectionManager.get_client()  # invalidate() replaced it (v0.51.0)
             assert "tdl_note" not in await _tables(client)
         assert type(raised.value) is SurrealDbAuthenticationError
         assert str(raised.value).startswith("Can't apply table definition: 'tdl_note' -> ")

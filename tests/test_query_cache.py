@@ -3128,7 +3128,8 @@ class TestScopeE2E:
     @pytest.mark.parametrize("kind", ["ws", "http"])
     async def test_every_identity_change_mints_a_new_scope(self, kind: str) -> None:
         """M1: root, ``signin(store=False)`` as ``a``, as ``b``, ``signin`` as ``a``, ``invalidate()`` — the same
-        client reads other rows at each step, so each step has a scope of its own and retires the previous one."""
+        client reads other rows at each step, so each step has a scope of its own and retires the previous one.
+        ``invalidate()`` gives the event loop a new client (v0.51.0), whose scope is new too."""
 
         async def as_root() -> None:
             return None
@@ -3140,11 +3141,17 @@ class TestScopeE2E:
             (_sign_in_as("a", store=True), ["a1"]),
             (SurrealDBConnectionManager.invalidate, ["a1", "b1", "b2"]),
         ]
-        async with auth_db(kind) as client:
+        async with auth_db(kind) as first:
+            client = first
             scopes: list[int] = []
             for step, notes in steps:
                 await step()
-                assert await SurrealDBConnectionManager.get_client() is client
+                current = await SurrealDBConnectionManager.get_client()
+                if step is steps[-1][0]:
+                    assert current is not client, "invalidate() publishes a new client"
+                else:
+                    assert current is client
+                client = current
                 scope = SurrealDBConnectionManager._cache_scope(client)
                 assert scope is not None
                 assert scope in QueryCache._live_scopes
@@ -3668,12 +3675,12 @@ class TestIdentityE2E:
 
     async def test_each_identity_reads_its_own_rows(self, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
         async with auth_db(kind) as client:
-            requests = _requests(monkeypatch, client)
+            counted = [_requests(monkeypatch, client)]
 
             async def read(expected: list[str], sends: int) -> None:
-                sent = requests()
+                sent = counted[0]()
                 assert await _note_ids() == expected
-                assert requests() - sent == sends
+                assert counted[0]() - sent == sends
 
             await _sign_in_as("a", store=True)()
             await read(["a1"], 1)
@@ -3689,6 +3696,8 @@ class TestIdentityE2E:
             await read(["a1"], 0)
             await SurrealDBConnectionManager.invalidate()
             assert QueryCache.stats()["entries"] == 0
+            # v0.51.0: invalidate() gives the loop a new client; its requests are counted from here.
+            counted[0] = _requests(monkeypatch, await SurrealDBConnectionManager.get_client())
             await read(["a1", "b1", "b2"], 1)
             await read(["a1", "b1", "b2"], 0)
 
@@ -3721,7 +3730,9 @@ async def _account_access(client: Any, wanted: bool = True) -> AsyncIterator[Non
     finally:
         if wanted:
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(client.query(f"REMOVE ACCESS {QcAccount.get_access_name()} ON DATABASE;"), 10)
+                # The loop's client now: invalidate() (v0.51.0) may have replaced *client*.
+                current = await SurrealDBConnectionManager.get_client()
+                await asyncio.wait_for(current.query(f"REMOVE ACCESS {QcAccount.get_access_name()} ON DATABASE;"), 10)
 
 
 async def _item(key: str = "i1") -> Any:
@@ -3936,6 +3947,9 @@ class TestWriteInvalidationE2E:
                 await client.query(case.change)
             await case.write(client)
             assert QueryCache.get("user") is None
+            current = await SurrealDBConnectionManager.get_client()
+            if current is not client:  # invalidate() (manager_signup) gives the loop a new client (v0.51.0)
+                requests = _requests(monkeypatch, current)
             sent = requests()
             fresh = case.render(await case.read(True))
             assert requests() == sent + 1, "the read after the write was answered from the cache"

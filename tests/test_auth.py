@@ -605,23 +605,25 @@ class TestInvalidateE2E:
     @pytest.mark.asyncio
     async def test_leaves_the_connection_usable_at_the_configured_identity(self) -> None:
         """The SDK's ``invalidate()`` alone leaves the session anonymous, and every later ORM
-        call on that shared client would fail. The ORM signs back in, so "log out" does not
-        mean "break the connection"."""
-        async with auth_client() as client:
+        call on that shared client would fail. The ORM comes back at the configured identity, so "log out" does
+        not mean "break the connection": v0.51.0 gives this event loop a new client for it."""
+        async with auth_client():
             await _signup(_unique_email())
 
             await SurrealDBConnectionManager.invalidate()
 
+            client = await SurrealDBConnectionManager.get_client()
             await client.query(f"SELECT * FROM {AUTH_TABLE};", {})  # no reconnect() needed
 
     @pytest.mark.asyncio
     async def test_really_ends_the_record_session(self) -> None:
         """Unlike a system-user signin, which leaves ``$auth`` in place."""
-        async with auth_client() as client:
+        async with auth_client():
             await _signup(_unique_email())
 
             await SurrealDBConnectionManager.invalidate()
 
+            client = await SurrealDBConnectionManager.get_client()
             assert await _client.query(client, "RETURN $auth;", {}) is None
 
     @pytest.mark.asyncio
