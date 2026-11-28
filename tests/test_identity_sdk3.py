@@ -212,6 +212,99 @@ class TestSdkProviderLayout:
         assert "_authorise" in SdkAsyncHttpConnection._send.__code__.co_names, _TOKEN_HANDLING_CHANGED
 
 
+def _direct_calls(function: Any) -> list[ast.Call]:
+    """The calls *function*'s own body makes, nested function definitions left out."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    calls: list[ast.Call] = []
+    todo: list[ast.AST] = list(ast.iter_child_nodes(tree.body[0]))
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        todo.extend(ast.iter_child_nodes(node))
+    return calls
+
+
+def _status_calls(function: Any) -> set[str]:
+    """The statuses *function* sets itself (``self._set_status("<status>", …)``)."""
+    return {
+        call.args[0].value
+        for call in _direct_calls(function)
+        if isinstance(call.func, ast.Attribute)
+        and call.func.attr == "_set_status"
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+    }
+
+
+#: The functions of the SDK's session tracking that may write a session's access token.
+_TOKEN_WRITERS = {"_note_tokens", "_note_authenticated", "_note_signed_out", "_note_reset", "token"}
+
+
+class TestSdkReconnectLayout:
+    """What the guard of a shared WebSocket client (v0.51.0) relies on in the SDK's reconnect: every request goes
+    through ``connect()``, which waits for a reconnect in progress; the reader announces a drop before it stops; the
+    replay never goes through ``connect()``; and every change of a session's token is announced."""
+
+    def test_every_request_path_calls_connect(self) -> None:
+        for method in ("_send", "refresh", "revoke", "begin", "_renew"):
+            assert "connect" in getattr(SdkAsyncWsConnection, method).__code__.co_names, (method, _TOKEN_HANDLING_CHANGED)
+        assert "connect" in _reached_from("kill", _ws_methods()), _TOKEN_HANDLING_CHANGED
+        for method in ("commit", "cancel"):
+            assert "_send" in getattr(SdkAsyncWsConnection, method).__code__.co_names, (method, _TOKEN_HANDLING_CHANGED)
+        assert "_await_reconnect" in SdkAsyncWsConnection.connect.__code__.co_names, _TOKEN_HANDLING_CHANGED
+
+    def test_the_replay_never_goes_through_connect(self) -> None:
+        methods = _ws_methods()
+        for method in ("_restore", "_restore_session"):
+            reached = _reached_from(method, methods) | methods[method]
+            assert "_note_signed_out" in reached, (method, _TOKEN_HANDLING_CHANGED)
+            assert not reached & {"connect", "_send"}, (method, _TOKEN_HANDLING_CHANGED)
+        assert {name for name, calls in methods.items() if "_restore" in calls} == {"_reopen"}, _TOKEN_HANDLING_CHANGED
+
+    def test_the_reader_announces_a_drop_before_it_stops(self) -> None:
+        module = inspect.getmodule(SdkAsyncWsConnection)
+        tree = ast.parse(textwrap.dedent(inspect.getsource(module._read_frames)))  # type: ignore[union-attr]
+        finally_calls = [
+            node.func.attr
+            for statement in ast.walk(tree)
+            if isinstance(statement, ast.Try)
+            for block in statement.finalbody
+            for node in ast.walk(block)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        ]
+        assert "_reader_stopped" in finally_calls, _TOKEN_HANDLING_CHANGED
+        assert {"reconnecting", "disconnected"} <= _status_calls(SdkAsyncWsConnection._reader_stopped), _TOKEN_HANDLING_CHANGED
+
+    def test_a_session_token_is_written_only_where_it_is_announced(self) -> None:
+        for module in (inspect.getmodule(SdkAsyncWsConnection._note_tokens), inspect.getmodule(SdkAsyncWsConnection)):
+            tree = ast.parse(inspect.getsource(module))  # type: ignore[arg-type]
+            for function in ast.walk(tree):
+                if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(function):
+                    for target in node.targets if isinstance(node, ast.Assign) else []:
+                        if isinstance(target, ast.Attribute) and target.attr == "access":
+                            assert function.name in _TOKEN_WRITERS, (function.name, _TOKEN_HANDLING_CHANGED)
+        for name in ("_note_tokens", "_note_authenticated", "_note_signed_out", "_note_reset"):
+            emits = [
+                call
+                for call in _direct_calls(getattr(SdkAsyncWsConnection, name))
+                if isinstance(call.func, ast.Attribute)
+                and call.func.attr == "_emit"
+                and call.args
+                and isinstance(call.args[0], ast.Constant)
+                and call.args[0].value == "auth"
+            ]
+            assert emits, (name, _TOKEN_HANDLING_CHANGED)
+            assert all(isinstance(call.args[-1], ast.Name) and call.args[-1].id == "session_id" for call in emits), (
+                name,
+                _TOKEN_HANDLING_CHANGED,
+            )
+
+
 # ==================== retire() ====================
 
 

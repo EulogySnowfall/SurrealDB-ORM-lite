@@ -973,12 +973,14 @@ class SurrealDBConnectionManager:
         Like every way the ORM gets a client, it marks the ORM writes in progress as having reached the database
         (``cache.reaching()``, issue #325).
 
-        SDK 3.0 (v0.50.0): a server client is built without the SDK's own reconnect and query streaming
-        (:func:`_new_sdk_client`); a WebSocket client refuses every request once its connection drops
-        (``_client.refuse_on_drop``). v0.51.0: a client signed in as the configured user is signed in by the SDK from
-        the credentials it is built with (``auth=``, :func:`_configured_provider`) — WebSocket when it connects, HTTP
-        before its first request — and renewed by it before its token expires (``renew_access``); the ORM never signs
-        it in by hand. A shared WebSocket client carries the guard of ``_client.guard``. A server outside the versions the SDK supports raises a
+        SDK 3.0 (v0.50.0): a server client is built without query streaming (:func:`_new_sdk_client`). v0.51.0: a
+        client signed in as the configured user is signed in by the SDK from the credentials it is built with
+        (``auth=``, :func:`_configured_provider`) — WebSocket when it connects, HTTP before its first request — and
+        renewed by it before its token expires (``renew_access``); the ORM never signs it in by hand. A shared
+        WebSocket client reconnects through the SDK with the connection's policy (``reconnect=``), behind the guard of
+        ``_client.guard``: after a reconnect, no request runs before the server confirmed the identity the manager put
+        on the client. With ``reconnect=False`` it refuses every request once its connection drops, as in v0.50.0.
+        Anonymous clients never reconnect. A server outside the versions the SDK supports raises a
         ``SurrealDbConnectionError`` naming its version, not retryable, chained to the SDK's ``UnsupportedVersionError``.
 
         On an **embedded** URL the SDK's constructor opens the in-process engine and ``connect()``
@@ -1004,31 +1006,39 @@ class SurrealDBConnectionManager:
         renew_access, epoch = cls.__renew_access, cls.__settings_epoch
         embedded = is_embedded_url(url)
         shared = signin_as_configured and not embedded
+        websocket = url.startswith(("ws://", "wss://"))
+        policy = _reconnect_policy(cls.__reconnect) if shared and websocket else None
         client: Any = None
         try:
             if shared:
                 assert user is not None
                 assert password is not None
                 client = _new_sdk_client(
-                    url, embedded=False, auth=_configured_provider(user, password), renew_access=renew_access
+                    url,
+                    embedded=False,
+                    auth=_configured_provider(user, password),
+                    renew_access=renew_access,
+                    reconnect=policy,
                 )
             else:
                 client = _new_sdk_client(url, embedded=embedded)
             # Degenerate geometries and out-of-range datetimes are read as in 0.40.x (``decoding.py``); ``install``
             # is a no-op once the SDK reads them itself (capability probes), or has another layout.
             _decoding.install(client)
+            guarded = None
             if shared:
-                # Before connect(): from its first event on, a drop the SDK does not replay makes the client refuse
-                # every request (v0.51.0). HTTP clients only keep their state.
-                _client.guard(client, sdk_reconnect=False, epoch=epoch, dropped=_DROPPED_TEXT)
+                # Before connect(): from its first event on, the guard follows the client's connection (v0.51.0).
+                # HTTP clients only keep their state.
+                guarded = _client.guard(client, sdk_reconnect=policy is not None, epoch=epoch, dropped=_DROPPED_TEXT, owner=cls)
                 _client.track(client, epoch=epoch)
             if embedded:
                 await client.connect()
             # WebSocket connections require explicit connect(); a shared one signs in as the configured user there.
-            elif url.startswith(("ws://", "wss://")):
+            elif websocket:
                 await client.connect(url)
-                # From here, a drop makes every request on this client fail, never reopen a socket.
-                _client.refuse_on_drop(client, _DROPPED_TEXT)
+                if guarded is None or policy is None:
+                    # From here, a drop makes every request on this client fail, never reopen a socket.
+                    _client.refuse_on_drop(client, _DROPPED_TEXT)
             # Over HTTP, this first request signs a shared client in as the configured user.
             await client.use(namespace, database)
         except Exception as e:
@@ -1223,6 +1233,83 @@ class SurrealDBConnectionManager:
         await _client.retire(client, _DROPPED_TEXT, retryable=True)
         for key in uuids:
             mark_killed(key)
+
+    # ------------------------------------------------------------------
+    # The post-reconnect check of a shared WebSocket client (v0.51.0, _client.GuardOwner)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    @_routed("current")
+    def _guard_superseded(cls, client: Any, state: _client.ClientState) -> bool:
+        """Whether the reconnected *client* is no longer what the connection serves: built under older settings, or
+        stamped with the configured identity or the stored session while the connection now comes back as another
+        one (a ``signin(store=True)``, ``clear_session()`` or ``invalidate()`` meanwhile, on any event loop)."""
+        if state.epoch != cls.__settings_epoch:
+            return True
+        stamp = state.stamp
+        return state.kind in ("configured", "stored") and (stamp is None or stamp.fingerprint != cls._replay_identity())
+
+    @classmethod
+    @_routed("current")
+    async def _guard_replace(cls, client: Any) -> None:
+        """Stop serving the reconnected *client* (:meth:`_discard_dead_client`): the next call gets a new client at
+        the connection's identity and settings."""
+        await cls._discard_dead_client(asyncio.get_running_loop(), client)
+
+    @classmethod
+    @_routed("current")
+    async def _guard_lost(
+        cls, client: Any, state: _client.ClientState, start: IdentityStamp | None
+    ) -> BaseException | _client.Undecided | None:
+        """The reconnected *client* does not run as the identity the manager put on it (*start*, the stamp the check
+        read): decided by what that was, and by the stored session as it is now.
+
+        - the stored session: put back on the client (``authenticate``), then confirmed; refused by the server, it is
+          forgotten — unless another one was stored meanwhile — and the client replaced: every request of the
+          reconnect raises ``SurrealDbAuthenticationError`` (the v0.21.0 rule for a refused replay);
+        - a ``store=False`` identity: nothing can put it back (the manager keeps no such token), so the loop enters
+          the lost-identity state (v0.28.0) and the client is replaced;
+        - the configured identity: the client is replaced, with the retryable drop error.
+
+        :return: ``None`` when the identity is back, else the error every request of the reconnect raises, or
+            :class:`~._client.Undecided`.
+        """
+        loop = asyncio.get_running_loop()
+        if state.kind == "stored":
+            stored = cls._stored()
+            if stored is None or (start is not None and start.fingerprint != cls._replay_identity()):
+                await cls._discard_dead_client(loop, client)
+                return _dropped_error()
+            try:
+                await client.authenticate(stored.access)
+            except Exception as exc:
+                if is_connection_failure(exc, client) or isinstance(exc, SurrealDbConnectionError):
+                    return _client.Undecided.NO_DECISION
+                if state.stamp != start:
+                    return _client.Undecided.START_OVER
+                cls._set_stored(None, expected=stored)
+                await cls._discard_dead_client(loop, client)
+                refused = SurrealDbAuthenticationError(_STORED_REFUSED_TEXT)
+                refused.__cause__ = exc
+                return refused
+            if state.stamp != start:
+                return _client.Undecided.START_OVER
+            # In the step the identity call returned: the guard never sees it next to an older stamp.
+            cls._stamp_identity(client, replayable=True, kind="stored", access=stored.access)
+            return None
+        if state.kind == "unstored":
+            cls.__lost_identity.add(loop)
+            await cls._discard_dead_client(loop, client)
+            return cls._lost_identity_error(cls._connection_name)
+        await cls._discard_dead_client(loop, client)
+        return _dropped_error()
+
+    @classmethod
+    @_routed("current")
+    def _guard_confirmed(cls, client: Any) -> None:
+        """The server confirmed the reconnected *client*'s identity: a new query-cache scope, so nothing cached before
+        the outage is served after it (the stamp stays)."""
+        _cache.bind_scope(client)
 
     @staticmethod
     def _fingerprint(url: str | None, namespace: str | None, database: str | None, user: str | None, token: str | None) -> str:
@@ -3937,6 +4024,18 @@ _DROPPED_TEXT = (
     "This SurrealDB connection dropped; the ORM does not reopen it. Get a new client with "
     "SurrealDBConnectionManager.get_client()."
 )
+#: What the requests that waited for a reconnect raise when the server refused the stored session (v0.51.0).
+_STORED_REFUSED_TEXT = "The stored session was refused when the connection came back; it was forgotten. Sign in again."
+
+
+def _dropped_error() -> SurrealDbConnectionError:
+    """The retryable drop error of a request that was not sent (v0.51.0)."""
+    error = SurrealDbConnectionError(_DROPPED_TEXT)
+    error.retryable = True
+    error.may_have_run = False
+    return error
+
+
 #: Why the client of an event loop that is closed refuses its requests.
 _CLOSED_LOOP_TEXT = (
     "This SurrealDB connection belonged to an event loop that is closed. Get a new client with "
@@ -4006,14 +4105,20 @@ def _not_adopted(
 
 
 def _new_sdk_client(
-    url: str, *, embedded: bool, auth: Callable[[], Awaitable[Any]] | None = None, renew_access: bool = False
+    url: str,
+    *,
+    embedded: bool,
+    auth: Callable[[], Awaitable[Any]] | None = None,
+    renew_access: bool = False,
+    reconnect: ReconnectPolicy | None = None,
 ) -> Any:
     """A new SDK 3.0 client for *url*, not connected (v0.50.0).
 
     The embedded engine takes the URL only. A server client is built with:
 
-    - ``reconnect=False``: the ORM replaces a dropped client itself and replays its session (v0.21.0); two reconnect
-      mechanisms on one socket would race.
+    - the SDK's reconnect with *reconnect*'s options for a shared WebSocket client of a connection whose
+      ``reconnect`` is on (v0.51.0, behind the manager's guard), else ``reconnect=False``: the ORM replaces a dropped
+      client itself and replays its session (v0.21.0).
     - ``streaming=False``: one buffered answer per request on every server line (2.x and 3.1 never stream).
     - ``renew_access=False``: the SDK never spends a refresh token the ORM stored (they are single use) — the
       application's ``signin(refresh=…)`` and the reconnect replay keep working.
@@ -4030,7 +4135,15 @@ def _new_sdk_client(
         return AsyncSurreal(url)
     timeout = _HTTP_TIMEOUT if url.startswith(("http://", "https://")) else None
     options: dict[str, Any] = {} if auth is None else {"auth": auth}
-    return AsyncSurreal(url, reconnect=False, streaming=False, renew_access=renew_access, timeout=timeout, **options)
+    sdk_reconnect: Any = False if reconnect is None else reconnect.to_sdk()
+    return AsyncSurreal(url, reconnect=sdk_reconnect, streaming=False, renew_access=renew_access, timeout=timeout, **options)
+
+
+def _reconnect_policy(setting: bool | ReconnectPolicy) -> ReconnectPolicy | None:
+    """The policy a connection's ``reconnect`` setting stands for: ``True`` is the default policy, ``False`` none."""
+    if isinstance(setting, ReconnectPolicy):
+        return setting
+    return ReconnectPolicy() if setting else None
 
 
 def _configured_provider(user: str, password: str) -> Callable[[], Awaitable[Any]]:

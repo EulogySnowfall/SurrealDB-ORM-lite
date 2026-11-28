@@ -236,9 +236,15 @@ def recv_task_of(client: Any) -> asyncio.Task[Any] | None:
 
 def is_dead(client: Any) -> bool:
     """Whether *client*'s WebSocket has dropped, or the ORM retired it (v0.50.0: it refuses every request, and its
-    reader is gone once it is closed). An HTTP client never is: it holds no socket."""
+    reader is gone once it is closed). An HTTP client never is: it holds no socket.
+
+    A shared WebSocket client the SDK reconnects behind the manager's guard (v0.51.0) is dead only once it refuses
+    its requests (the SDK gave up, or the guard replaced it): while it reconnects, its requests wait.
+    """
     if _client.is_retired(client):
         return True
+    if _client.replays(client):
+        return False
     task = recv_task_of(client)
     return task is not None and task.done()
 

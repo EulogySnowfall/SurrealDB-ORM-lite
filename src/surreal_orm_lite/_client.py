@@ -42,9 +42,12 @@ refusal caused by a drop is retryable (the retry runs on a new client of the ORM
 
 Shared clients (v0.51.0): the configured user is signed in by the SDK itself, from the credentials the connection
 manager gives the client (its ``auth=``), and renewed by it. Each shared WebSocket client carries a guard
-(:func:`guard`): when its reader stops and nothing replays the connection, the client refuses every request at once,
-including one that was already inside ``connect()``. Each shared client keeps a :class:`ClientState`: the settings
-epoch it was built under and the identity the manager last put on it.
+(:func:`guard`). When its reader stops and nothing replays the connection, the client refuses every request at once,
+including one that was already inside ``connect()``. When the SDK reconnects it, no request is let through before the
+guard's post-reconnect check decided, once per reconnect, that the client still runs as the identity the manager put
+on it: an identity the SDK noted that the manager did not put on the client is a loss, and otherwise the server must
+confirm the identity (``RETURN $token``). Each shared client keeps a :class:`ClientState`: the settings epoch it was
+built under and the identity the manager last put on it.
 
 ``normalize()`` maps the SDK 3.0 values the ORM reads differently: SurrealDB's ``NULL`` (the SDK's ``Null``) is
 ``None``, a native set (``SurrealSet``) is a ``set`` — a ``list`` when a ``set`` would lose an item — and an open range
@@ -58,9 +61,10 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import enum
 import weakref
 from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 from uuid import UUID
 
 from ._sdk import (
@@ -82,10 +86,12 @@ from ._sdk import (
     parse_rpc_error,
 )
 from .exceptions import SurrealDbConnectionError, SurrealDbError
-from .resilience import IdentityStamp, StampKind
+from .resilience import IdentityStamp, StampKind, identity_key, key_hash
 
 __all__ = [
     "ClientState",
+    "GuardOwner",
+    "Undecided",
     "connection_error",
     "create",
     "delete",
@@ -106,6 +112,7 @@ __all__ = [
     "is_retired",
     "refuse",
     "refuse_on_drop",
+    "replays",
     "retire",
     "select",
     "state_of",
@@ -132,9 +139,8 @@ def _txn(txn_id: UUID | None) -> dict[str, Any]:
 _T = TypeVar("_T")
 
 #: Whether the request of the frontier call running in this context was let through to the transport: set ``False``
-#: by :func:`_sdk_call` before its SDK call, read by that same call when the SDK raises (``may_have_run``).
-# TODO(Task 8): nothing sets it to True on a WebSocket client yet, so a WebSocket request caught by a drop still
-# reports may_have_run=False.
+#: by :func:`_sdk_call` before its SDK call, ``True`` by a guarded client's ``connect()`` once it lets the request
+#: through (:func:`guard`, same task), read by that same frontier call when the SDK raises (``may_have_run``).
 _reached_transport: contextvars.ContextVar[bool] = contextvars.ContextVar("_reached_transport", default=False)
 
 #: The frontier calls in progress on each client (:func:`in_flight`); a client with none has no entry.
@@ -506,22 +512,80 @@ class ClientState:
         self.expected: str | tuple[str, str | None] | None = None
 
 
+#: The statement the guard asks the server after a reconnect, to confirm which identity the client's own session runs
+#: as: the claims of the session's token (``NONE`` for no token). A constant with no parameter; it reads no table.
+_CONFIRM_IDENTITY = "RETURN $token;"
+
+#: The claims that scope a token to a namespace, a database or an access method: the configured identity has none.
+_SCOPE_CLAIMS = frozenset({"NS", "DB", "AC"})
+
+
+class Undecided(enum.Enum):
+    """What the guard's owner answers when the post-reconnect check reached no decision (:class:`GuardOwner`)."""
+
+    #: The manager stamped the client while the check ran: the check starts over for the same reconnect.
+    START_OVER = "start over"
+    #: The connection failed again during the check: the check of the next reconnect decides.
+    NO_DECISION = "no decision"
+
+
+class GuardOwner(Protocol):
+    """What the post-reconnect check of a guarded client asks of its owner, the connection manager (v0.51.0)."""
+
+    def _guard_superseded(self, client: Any, state: "_Guard") -> bool:
+        """Whether *client* is no longer what the connection serves (older settings, another stored session)."""
+        ...  # pragma: no cover
+
+    async def _guard_replace(self, client: Any) -> None:
+        """Stop serving *client*: the next call of the connection gets a new client."""
+        ...  # pragma: no cover
+
+    async def _guard_lost(self, client: Any, state: "_Guard", start: IdentityStamp | None) -> BaseException | Undecided | None:
+        """*client*'s identity was not the one the manager put on it: put it back (``None``), or the error every
+        request of the reconnect raises, or :class:`Undecided`."""
+        ...  # pragma: no cover
+
+    def _guard_confirmed(self, client: Any) -> None:
+        """*client*'s identity was confirmed after a reconnect."""
+        ...  # pragma: no cover
+
+
+def _copy_error(error: BaseException) -> BaseException:
+    """A copy of *error* to raise in one more task: the same class, message, attributes and cause, no traceback."""
+    copied = copy.copy(error)
+    copied.__cause__ = error.__cause__
+    return copied.with_traceback(None)
+
+
 class _Guard(ClientState):
     """The per-client state of a shared WebSocket client (:func:`guard`).
 
-    Holds a weak reference to its client, so the client's listeners and its ``connect()`` replacement never keep it
-    alive.
+    Holds a weak reference to its client and to its owner, so the client's listeners and its ``connect()``
+    replacement never keep either alive; of an identity, it keeps hashes and the configured user's name only.
     """
 
-    def __init__(self, client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str) -> None:
+    def __init__(self, client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: GuardOwner | None) -> None:
         super().__init__(epoch=epoch)
         self._client = weakref.ref(client)
+        self._owner = None if owner is None else weakref.ref(owner)
         self.sdk_reconnect = sdk_reconnect
         self.dropped = dropped
         #: How many times the client's reader stopped (a drop or a close).
         self.drops = 0
         #: The reconnect generation: how many reconnects the SDK started.
         self.generation = 0
+        #: The last generation whose post-reconnect check decided.
+        self.checked = 0
+        #: What every request of that generation raises, or ``None`` when its check passed.
+        self.failure: BaseException | None = None
+        #: The identities the SDK noted on the client's own session during the current generation (hashed identity
+        #: keys; ``None`` for a sign-out), whichever task noted them.
+        self.seen: list[str | None] = []
+        #: The last post-reconnect check started, and the generation it decides.
+        self.check_task: asyncio.Task[None] | None = None
+        self._check_generation = -1
+        #: The checks still running: their own requests go through without waiting for a check.
+        self._check_tasks: set[asyncio.Task[None]] = set()
         #: Whether the SDK started a reconnect it has not finished.
         self.reconnecting = False
         #: Internal observers of the client's status events, called with the event's name once the guard handled it.
@@ -536,34 +600,151 @@ class _Guard(ClientState):
         """The SDK's ``reconnecting`` event: the reader stopped and the SDK replays the session."""
         self.drops += 1
         self.generation += 1
+        self.seen = []
         self.reconnecting = True
         self._notify("reconnecting")
 
     def on_connected(self, *_version: Any) -> None:
-        """The SDK's ``connected`` event."""
+        """The SDK's ``connected`` event (not a signal of anything: the SDK sends it again for one connection)."""
         self.reconnecting = False
         self._notify("connected")
 
     def on_disconnected(self) -> None:
-        """The SDK's ``disconnected`` event: the reader stopped (or the client closed), or the SDK gave up."""
+        """The SDK's ``disconnected`` event: the reader stopped and nothing replays the connection (the SDK's
+        reconnect is off, or it gave up), or the client was closed."""
         self.drops += 1
         client = self._client()
-        if client is not None and (not self.sdk_reconnect or self.reconnecting):
-            # Nothing will replay this connection: the client refuses every request from now on, before any of them
-            # can be sent on a connection the ORM did not set up. A deliberate retirement keeps its reason.
+        if client is not None:
+            # The client refuses every request from now on, before any of them can be sent on a connection the ORM
+            # did not set up. A deliberate retirement keeps its reason.
             refuse(client, self.dropped, retryable=True)
         self.reconnecting = False
         self._notify("disconnected")
 
+    def on_auth(self, tokens: Any, session_id: Any = None) -> None:
+        """The SDK's ``auth`` event: an identity it noted on a session. Recorded for the client's own session only;
+        the post-reconnect check decides what it means."""
+        if session_id is not None:
+            return
+        access = None if tokens is None else getattr(tokens, "access", None)
+        self.seen.append(None if access is None else key_hash(identity_key(access)))
 
-def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str) -> _Guard | None:
+    def dropped_error(self) -> SurrealDbConnectionError:
+        """The retryable error of a request the client will not let through after a drop: nothing was sent."""
+        error = SurrealDbConnectionError(self.dropped)
+        error.retryable = True
+        error.may_have_run = False
+        return error
+
+    def is_check(self) -> bool:
+        """Whether the running task is one of this client's post-reconnect checks."""
+        task = asyncio.current_task()
+        return task is not None and task in self._check_tasks
+
+    async def check(self) -> None:
+        """Wait for the post-reconnect check of the current generation, starting it when none runs.
+
+        The check runs in a task of its own, shielded: a request that is cancelled while it waits never cancels it.
+        """
+        generation = self.generation
+        task = self.check_task
+        if task is None or task.done() or self._check_generation != generation:
+            task = asyncio.get_running_loop().create_task(self._check(generation))
+            self._check_tasks.add(task)
+            task.add_done_callback(self._check_tasks.discard)
+            self.check_task, self._check_generation = task, generation
+        await asyncio.shield(task)
+
+    def _decide(self, generation: int, failure: BaseException | None) -> None:
+        if generation > self.checked:
+            self.checked, self.failure = generation, failure
+
+    def _confirms(self, answer: Any) -> bool:
+        """Whether *answer*, the server's claims for the client's own session, are the identity expected."""
+        if not isinstance(answer, dict):
+            return False
+        expected = self.expected
+        if isinstance(expected, tuple):
+            return answer.get("ID") == expected[1] and not _SCOPE_CLAIMS & answer.keys()
+        return expected is not None and key_hash(identity_key(answer)) == expected
+
+    async def _check(self, generation: int) -> None:
+        """The post-reconnect check: decide once, for the reconnect *generation*, whether the client still runs as
+        the identity the manager put on it.
+
+        In order: a client the connection no longer serves is replaced; an identity the SDK noted during the
+        reconnect that is not the stamp's is a loss; otherwise the server must confirm the identity
+        (:data:`_CONFIRM_IDENTITY`), anything else being a loss. A loss is handled by the owner, by what the manager
+        put on the client. A stamp made while the check runs makes it start over; a connection failure ends it
+        without a decision.
+        """
+        client = self._client()
+        owner = None if self._owner is None else self._owner()
+        if client is None:  # pragma: no cover - the waiting request holds the client
+            return
+        while True:
+            start = self.stamp
+            if owner is not None and owner._guard_superseded(client, self):
+                await owner._guard_replace(client)
+                self._decide(generation, self.dropped_error())
+                return
+            # An identity the SDK noted that the manager did not put on the client: compared with the stamp as it is
+            # now, so the manager's own identity call, stamped in the same step, is never taken for a foreign one.
+            # The configured identity is signed in afresh at every reconnect: the server confirms it below.
+            lost = self.kind in ("stored", "unstored") and any(key != self.expected for key in self.seen)
+            if not lost:
+                try:
+                    answer = await query(client, _CONFIRM_IDENTITY)
+                except SurrealDbConnectionError:
+                    return  # the connection failed again: the next reconnect's check decides
+                except Exception:
+                    lost = True  # the server did not confirm the identity
+                else:
+                    if self.stamp != start:
+                        continue
+                    lost = not self._confirms(answer)
+            if self.stamp != start:
+                continue
+            if not lost:
+                if owner is not None:
+                    owner._guard_confirmed(client)
+                self._decide(generation, None)
+                return
+            if owner is None:
+                refuse(client, self.dropped, retryable=True)
+                self._decide(generation, self.dropped_error())
+                return
+            outcome = await owner._guard_lost(client, self, start)
+            if outcome is Undecided.START_OVER:
+                continue
+            if outcome is Undecided.NO_DECISION:
+                return
+            self._decide(generation, outcome)
+            return
+
+    async def raise_decided(self, client: Any, url: str | None) -> None:
+        """Raise what a request on *client* must raise instead of being let through: the outcome of the current
+        reconnect's check when it failed, else the refusal of a client that refuses its requests."""
+        if self.checked == self.generation and self.failure is not None:
+            raise _copy_error(self.failure)
+        if is_retired(client):
+            await client.connect(url)  # the refusal: raises, nothing is sent
+
+
+def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: GuardOwner | None = None) -> _Guard | None:
     """Install the connection manager's guard on the shared WebSocket *client* (v0.51.0), before its ``connect()``.
 
-    The guard counts the times the client's reader stops. When nothing will replay the connection (the SDK's
-    reconnect is off, or it gave up), the client refuses every request from then on (:func:`refuse`, retryable,
-    *dropped*), at once, in the SDK's own event. Its ``connect()``, which every request of the SDK goes through, is
-    replaced on the instance: a request that was already inside ``connect()`` when the reader stopped raises that
-    refusal instead of being let through, so nothing is sent on a connection the ORM did not set up.
+    The guard follows the client's connection through the SDK's events. When nothing will replay the connection (the
+    SDK's reconnect is off, or it gave up, or the client was closed), the client refuses every request from then on
+    (:func:`refuse`, retryable, *dropped*), at once, in the SDK's own event. Its ``connect()``, which every request of
+    the SDK goes through, is replaced on the instance:
+
+    - a request that was inside ``connect()`` when the reader stopped is not let through as it is: it waits for the
+      SDK's reconnect, or raises the refusal, so nothing is sent on a connection the ORM did not set up;
+    - after a reconnect, no request is let through before the post-reconnect check decided, once for the reconnect,
+      that the client still runs as the identity the manager put on it (the server must confirm it); a request of a
+      reconnect whose check failed raises the check's outcome;
+    - a request let through is marked as handed to the transport (``may_have_run``, :func:`_sdk_call`).
 
     A no-op for an object that is not an SDK WebSocket client (fakes, HTTP, the embedded engine), like
     :func:`refuse`.
@@ -571,35 +752,65 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str) -> _Gua
     :param sdk_reconnect: whether the client was built with the SDK's reconnect on.
     :param epoch: the connection's settings epoch the client is built under.
     :param dropped: the text of the refusal of a dropped client.
+    :param owner: the connection manager the post-reconnect check asks (:class:`GuardOwner`); without one, a loss
+        makes the client refuse its requests.
     :return: the guard, or ``None`` when none was installed.
     """
     if SdkAsyncWsConnection is None or not isinstance(client, SdkAsyncWsConnection):
         return None
-    state = _Guard(client, sdk_reconnect=sdk_reconnect, epoch=epoch, dropped=dropped)
+    state = _Guard(client, sdk_reconnect=sdk_reconnect, epoch=epoch, dropped=dropped, owner=owner)
     client._orm_guard = state  # type: ignore[attr-defined]
     client.subscribe("reconnecting", state.on_reconnecting)
     client.subscribe("connected", state.on_connected)
     client.subscribe("disconnected", state.on_disconnected)
+    client.subscribe("auth", state.on_auth)
     # The class's connect, called with the client: a bound method kept here would keep the client alive.
     original = type(client).connect
     held = state._client
 
     async def gated(url: str | None = None) -> None:
-        while True:
-            target = held()
-            if target is None:  # pragma: no cover - the caller holds the client
-                return
-            seen = state.drops
+        target = held()
+        if target is None:  # pragma: no cover - the caller holds the client
+            return
+        if state.is_check():
             await original(target, url)
-            if state.drops == seen:
-                return
-            # The reader stopped while the request was inside connect(): it is not let through as it is.
-            if is_retired(target):
-                await target.connect(url)  # the refusal: raises, nothing is sent
-            del target
+            _reached_transport.set(True)
+            return
+        while True:
+            seen = state.drops
+            try:
+                await original(target, url)  # waits while the SDK reconnects
+            except ConnectionUnavailableError:
+                # The SDK gave up while the request waited: the client's refusal says so (nothing was sent).
+                if state.drops != seen and is_retired(target):
+                    await state.raise_decided(target, url)
+                raise
+            if state.drops != seen:
+                # The reader stopped while the request was inside connect(): it waits for the replay, then for the
+                # check, or raises the refusal.
+                if is_retired(target):
+                    await target.connect(url)
+                continue
+            if state.checked != state.generation:
+                await state.check()
+                if state.drops != seen or state.checked != state.generation:
+                    # The connection dropped again during the check, or it decided nothing: go round again.
+                    if is_retired(target):
+                        await state.raise_decided(target, url)
+                    continue
+            await state.raise_decided(target, url)
+            break
+        _reached_transport.set(True)
 
     client.connect = gated  # type: ignore[method-assign]
     return state
+
+
+def replays(client: Any) -> bool:
+    """Whether *client* is a shared WebSocket client whose connection the SDK reconnects behind the guard: such a
+    client is replaced only when it refuses its requests."""
+    state = state_of(client)
+    return isinstance(state, _Guard) and state.sdk_reconnect
 
 
 def state_of(client: Any) -> ClientState | None:

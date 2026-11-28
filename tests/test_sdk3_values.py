@@ -29,6 +29,7 @@ from surreal_orm_lite import (
     Count,
     Duration,
     Range,
+    ReconnectPolicy,
     SurrealConfigDict,
     SurrealDBConnectionManager,
     _client,
@@ -135,8 +136,8 @@ class TestClientOptionsUnit:
     async def test_by_default_a_shared_client_is_signed_in_and_renewed_by_the_sdk(
         self, monkeypatch: pytest.MonkeyPatch, url: str, timeout: float | None
     ) -> None:
-        """v0.51.0 (I2): the configured user signs in through ``auth=`` and its token is renewed; the SDK's own
-        reconnect stays off."""
+        """v0.51.0 (I2): the configured user signs in through ``auth=`` and its token is renewed; a WebSocket client
+        reconnects through the SDK with the default policy (an HTTP client holds no socket)."""
         calls = _spy_constructor(monkeypatch)
         SurrealDBConnectionManager.set_connection(url=url, user="root", password="root", namespace="ns", database="db")
 
@@ -145,9 +146,22 @@ class TestClientOptionsUnit:
         [(built, options)] = calls
         assert built == url
         assert callable(options.pop("auth"))
-        assert options == {"reconnect": False, "streaming": False, "renew_access": True, "timeout": timeout}
+        reconnect = ReconnectPolicy().to_sdk() if url.startswith("ws") else False
+        assert options == {"reconnect": reconnect, "streaming": False, "renew_access": True, "timeout": timeout}
         assert isinstance(opened, _OpenedClient) and opened.signins == [], "the ORM never signs it in by hand"
         assert "_orm_guard" not in vars(opened), "a client that is not the SDK's carries no guard"
+
+    @pytest.mark.asyncio
+    async def test_a_websocket_client_reconnects_with_the_connections_policy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = _spy_constructor(monkeypatch)
+        policy = ReconnectPolicy(attempts=None, delay=0.5, max_delay=3.0)
+        SurrealDBConnectionManager.set_connection(
+            url="ws://db.invalid:8000/rpc", user="root", password="root", namespace="ns", database="db", reconnect=policy
+        )
+
+        await SurrealDBConnectionManager._open_client(signin_as_configured=True)
+
+        assert calls[0][1]["reconnect"] == policy.to_sdk()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("url", "timeout"), [("ws://db.invalid:8000/rpc", None), ("https://db.invalid", 30.0)])

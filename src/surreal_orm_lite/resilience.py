@@ -86,14 +86,19 @@ class ReconnectPolicy:
         )
 
 
-def identity_key(token: str) -> dict[str, Any] | str:
+def identity_key(token: str | dict[str, Any]) -> dict[str, Any] | str:
     """The identity *token* stands for: its claims without ``exp``, ``iat``, ``nbf`` and ``jti``.
 
     Two tokens the server issued to the same user, access method, namespace and database key the same, so a renewed
     token is not a new identity; another user, access method, namespace or database keys differently. The claims are
     read **without verifying the signature**: the key only compares tokens the server issued to the ORM, it never
     authorises anything. A token whose claims cannot be read keys as itself.
+
+    *token* may also be the claims themselves, as the server answers them for a session (``RETURN $token``): they key
+    as the token that carries them.
     """
+    if isinstance(token, dict):
+        return {name: value for name, value in token.items() if name not in _TOKEN_CLAIMS}
     parts = token.split(".")
     if len(parts) != 3:
         return token
