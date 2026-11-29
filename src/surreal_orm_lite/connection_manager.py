@@ -66,7 +66,17 @@ from .live import (
     release_subscribers,
     require_websocket,
 )
-from .resilience import IdentityStamp, ReconnectPolicy, StampKind, call_listeners, identity_key, key_hash
+from .resilience import (
+    CONNECTION_EVENTS,
+    ConnectionEvent,
+    ConnectionStatus,
+    IdentityStamp,
+    ReconnectPolicy,
+    StampKind,
+    call_listeners,
+    identity_key,
+    key_hash,
+)
 from .routing import check_call_transaction, check_name
 from .schema import (
     Event,
@@ -1233,6 +1243,109 @@ class SurrealDBConnectionManager:
         await _client.retire(client, _DROPPED_TEXT, retryable=True)
         for key in uuids:
             mark_killed(key)
+
+    # ------------------------------------------------------------------
+    # Status and events (v0.51.0)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    @_routed("current")
+    def get_status(cls) -> ConnectionStatus:
+        """Where this event loop's client of the current connection is — the full SurrealDB-ORM's connection status.
+
+        ::
+
+            if SurrealDBConnectionManager.get_status() == "reconnecting":
+                ...  # the requests made now wait for the connection to come back
+
+        ``"disconnected"`` without a client on this loop (none opened yet, closed, or one that refuses its requests
+        after a drop: the next call opens a new one); a WebSocket client's status as the SDK reports it
+        (``"connecting"``, ``"reconnecting"``, ``"connected"``); ``"connected"`` for a cached HTTP client and for the
+        open embedded engine (one for the process). Never opens a client. A method, not a property: class-level
+        properties are not supported on Python 3.13 and later.
+        """
+        if is_embedded_url(cls.__url):
+            # The SDK's embedded client is a WebSocket client class whose status never leaves "disconnected".
+            return "disconnected" if cls.__embedded_client is None else "connected"
+        client = cls._cached_client()
+        return "disconnected" if client is None else _client.status_of(client)
+
+    @classmethod
+    @_routed("current")
+    def on(cls, event: ConnectionEvent, callback: Callable[..., Any]) -> Callable[[], None]:
+        """Call *callback* each time *event* happens on the current connection; returns the function that stops it.
+
+        ::
+
+            stop = SurrealDBConnectionManager.on("reconnecting", lambda: log.warning("database connection lost"))
+            ...
+            stop()
+
+        Registered on the connection — the ``using()`` block's, else the default one — for every **shared** WebSocket
+        client it opens, on any event loop, now or later (the clients of :meth:`get_client`); never for the
+        short-lived clients of :meth:`ephemeral_client`, of a model's ``signin()``/``signup()`` or of the sign-in
+        exchange. The arguments of *callback*:
+
+        - ``"connecting"`` (none): the SDK opens a socket;
+        - ``"connected"`` (the server version, a ``str``): opened or reconnected (the SDK may send it more than once
+          for one socket);
+        - ``"reconnecting"`` (none): the socket dropped and the SDK reconnects (``reconnect=``);
+        - ``"disconnected"`` (none): closed, or the SDK gave up; the next call opens a new client;
+        - ``"error"`` (a :class:`~surreal_orm_lite.exceptions.SurrealORMError` whose ``__cause__`` is the SDK's
+          error): a reconnect attempt or a renewal failed;
+        - ``"auth"`` (:class:`~surreal_orm_lite.auth.AuthTokens`, or ``None`` once forgotten), over WebSocket and
+          HTTP: the **stored session** changed — ``signin()``/``signup()``/``authenticate()`` with ``store=True``, a
+          renewal by the ORM, :meth:`invalidate`, :meth:`clear_session`, a refused session forgotten. Announced by the
+          ORM once per change; never for the configured user's sign-ins.
+
+        Nothing is announced from a client the ORM retired, or that refuses its requests after a drop (the error of
+        the give-up itself, which the SDK sends after ``"disconnected"``, included), nor on an embedded URL (no
+        socket). The SDK's ``"using"`` event is not one of these: the ORM selects the namespace and database itself.
+
+        *callback* runs at once, in the task or thread that noticed the change: keep it short. A coroutine function is
+        scheduled as a task on that event loop instead. What it raises is logged (``surreal_orm_lite.connection_manager``)
+        and ignored: a listener never breaks the connection, nor the listeners after it.
+
+        :return: a function that unregisters this registration (calling it again does nothing).
+        :raises ValueError: *event* is not one of the events above (nothing is registered).
+        :raises TypeError: *callback* is not callable (nothing is registered).
+        """
+        if not isinstance(event, str) or event not in CONNECTION_EVENTS:
+            raise ValueError(f"Unknown connection event {event!r}; expected one of {', '.join(CONNECTION_EVENTS)}.")
+        if not callable(callback):
+            raise TypeError(f"The listener must be callable, not {type(callback).__name__}.")
+        lock = cls.__listener_lock
+        listeners = cls.__listeners
+        with lock:
+            listeners.setdefault(event, []).append(callback)
+        registered = [True]
+
+        def unsubscribe() -> None:
+            with lock:
+                if not registered:
+                    return
+                registered.clear()
+                callbacks = listeners.get(event, [])
+                if callback in callbacks:
+                    callbacks.remove(callback)
+
+        return unsubscribe
+
+    @classmethod
+    @_routed("current")
+    def _emit(cls, event: ConnectionEvent, *args: Any) -> None:
+        """Call the connection's *event* listeners with *args* (:func:`~.resilience.call_listeners`)."""
+        with cls.__listener_lock:
+            callbacks = list(cls.__listeners.get(event, ()))
+        if callbacks:
+            call_listeners(callbacks, args, logger)
+
+    @classmethod
+    @_routed("current")
+    def _guard_event(cls, event: str, args: tuple[Any, ...]) -> None:
+        """A shared WebSocket client's status event or error, from its guard (``_client.GuardOwner``)."""
+        if event in CONNECTION_EVENTS:
+            cls._emit(cast(ConnectionEvent, event), *args)
 
     # ------------------------------------------------------------------
     # The post-reconnect check of a shared WebSocket client (v0.51.0, _client.GuardOwner)
@@ -2858,10 +2971,8 @@ class SurrealDBConnectionManager:
     @classmethod
     @_routed("current")
     def _emit_auth(cls, tokens: AuthTokens | None) -> None:
-        """Announce a change of the stored session to the connection's ``"auth"`` listeners."""
-        with cls.__listener_lock:
-            callbacks = list(cls.__listeners.get("auth", ()))
-        call_listeners(callbacks, (tokens,), logger)
+        """Announce a change of the stored session to the connection's ``"auth"`` listeners (:meth:`on`)."""
+        cls._emit("auth", tokens)
 
     @classmethod
     @_routed("current")

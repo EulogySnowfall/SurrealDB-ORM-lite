@@ -75,7 +75,7 @@ from .model_auth import AuthenticatedUserMixin, AuthResult
 from .model_base import BaseSurrealModel, SurrealConfigDict, get_registered_models
 from .q import Q
 from .query_set import QuerySet
-from .resilience import ReconnectPolicy
+from .resilience import ConnectionEvent, ConnectionStatus, ReconnectPolicy
 from .schema import Event, function_ddl
 from .search import Analyzer, Index, SearchHighlight, SearchOffsets, SearchScore
 from .signals import (
@@ -108,6 +108,8 @@ __all__ = [
     "SurrealDBConnectionManager",
     "ConnectionConfig",
     "ReconnectPolicy",
+    "ConnectionStatus",
+    "ConnectionEvent",
     "Transaction",
     "BufferedTransaction",
     "InteractiveTransaction",

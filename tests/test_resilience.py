@@ -16,8 +16,10 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import gc
 import json
+import re
 import threading
 import weakref
 from collections.abc import AsyncIterator, Iterator
@@ -2936,3 +2938,459 @@ class TestUnstoredStreamAcrossReconnectE2E:
                     assert await _server_lives() == []
         finally:
             await _drop_live_table()
+
+
+# ==================== Public on() and get_status() (Task 11: AC-15, AC-25) ====================
+
+
+#: The connection events of on(); the SDK's "using" is not one of them.
+_EVENTS = ("connecting", "connected", "reconnecting", "disconnected", "error", "auth")
+#: The status events of a WebSocket client, as on() forwards them.
+_STATUS_EVENTS = ("connecting", "connected", "reconnecting", "disconnected")
+
+
+class _Events:
+    """Every event the default connection's on() listeners receive: ``(event, arguments, thread id)``, in order."""
+
+    def __init__(self, *events: str) -> None:
+        self.seen: list[tuple[str, tuple[Any, ...], int]] = []
+        self.changed = asyncio.Event()
+        self._loop = asyncio.get_running_loop()
+        self.unsubscribers = [
+            SurrealDBConnectionManager.on(event, functools.partial(self._on, event))  # type: ignore[arg-type]
+            for event in events or _EVENTS
+        ]
+
+    def _on(self, event: str, *args: Any) -> None:
+        self.seen.append((event, args, threading.get_ident()))
+        if threading.get_ident() == threading.main_thread().ident:
+            self.changed.set()
+
+    def names(self, start: int = 0) -> list[str]:
+        return [event for event, _, _ in self.seen[start:]]
+
+    def close(self) -> None:
+        for unsubscribe in self.unsubscribers:
+            unsubscribe()
+
+    async def until(self, event: str, start: int = 0, timeout: float = 15.0) -> None:
+        """Wait until *event* was received after the first *start* events."""
+
+        async def wait() -> None:
+            while event not in self.names(start):
+                self.changed.clear()
+                await self.changed.wait()
+
+        await asyncio.wait_for(wait(), timeout)
+
+
+def _collapsed(names: list[str]) -> list[str]:
+    """*names* with each run of the same event as one (the SDK may send ``connected`` more than once per socket)."""
+    return [name for index, name in enumerate(names) if index == 0 or names[index - 1] != name]
+
+
+@pytest.mark.usefixtures("scripted")
+class TestEvents:
+    """AC-15 (unit): on() validates before registering, registers on the routed connection and returns an idempotent
+    unsubscribe; the guard forwards a shared client's status events and errors, never a refused client's;
+    get_status() never opens a client."""
+
+    @pytest.mark.parametrize("event", ["using", "bogus", "", 1, None])
+    def test_an_unknown_event_raises_value_error_and_registers_nothing(self, event: Any) -> None:
+        listeners = vars(default_connection_class())[_P + "listeners"]
+
+        with pytest.raises(ValueError, match="event"):
+            SurrealDBConnectionManager.on(event, print)
+
+        assert all(not callbacks for callbacks in listeners.values())
+
+    @pytest.mark.parametrize("callback", [None, 1, "print"])
+    def test_a_callback_that_is_not_callable_raises_type_error_and_registers_nothing(self, callback: Any) -> None:
+        listeners = vars(default_connection_class())[_P + "listeners"]
+
+        with pytest.raises(TypeError, match="callable"):
+            SurrealDBConnectionManager.on("connected", callback)
+
+        assert all(not callbacks for callbacks in listeners.values())
+
+    def test_an_unknown_event_is_reported_before_a_non_callable(self) -> None:
+        with pytest.raises(ValueError):
+            SurrealDBConnectionManager.on("bogus", None)  # type: ignore[arg-type]
+
+    def test_every_event_is_accepted(self) -> None:
+        seen: list[Any] = []
+        for event in _EVENTS:
+            SurrealDBConnectionManager.on(event, seen.append)  # type: ignore[arg-type]
+        listeners = vars(default_connection_class())[_P + "listeners"]
+        assert {event: len(listeners[event]) for event in _EVENTS} == dict.fromkeys(_EVENTS, 1)
+
+    def test_unsubscribe_stops_delivery_and_is_idempotent(self) -> None:
+        seen: list[Any] = []
+        unsubscribe = SurrealDBConnectionManager.on("auth", seen.append)
+        twice = SurrealDBConnectionManager.on("auth", seen.append)
+
+        SurrealDBConnectionManager._set_stored(AuthTokens("a1", None))
+        unsubscribe()
+        unsubscribe()  # a second call removes nothing more: the other registration of the same callback stays
+        SurrealDBConnectionManager._set_stored(AuthTokens("a2", None))
+        twice()
+        SurrealDBConnectionManager._set_stored(None)
+
+        assert seen == [AuthTokens("a1", None), AuthTokens("a1", None), AuthTokens("a2", None)]
+
+    async def test_the_listeners_belong_to_the_routed_connection(self) -> None:
+        SurrealDBConnectionManager.add_connection("ev_b", url=_UNREACHABLE, user="u", password="p", namespace="n", database="d")
+        try:
+            on_b: list[Any] = []
+            on_default: list[Any] = []
+            async with SurrealDBConnectionManager.using("ev_b"):
+                unsubscribe = SurrealDBConnectionManager.on("auth", on_b.append)
+            SurrealDBConnectionManager.on("auth", on_default.append)
+            b = SurrealDBConnectionManager._manager_for("ev_b")
+
+            assert vars(b)[_P + "listeners"]["auth"] == [on_b.append]
+            assert vars(default_connection_class())[_P + "listeners"]["auth"] == [on_default.append]
+            b._set_stored(AuthTokens("b", None))
+            assert (on_b, on_default) == ([AuthTokens("b", None)], [])
+            unsubscribe()
+            assert vars(b)[_P + "listeners"]["auth"] == []
+        finally:
+            await SurrealDBConnectionManager.remove_connection("ev_b")
+
+    def test_get_status_without_a_client_is_disconnected(self) -> None:
+        assert SurrealDBConnectionManager.get_status() == "disconnected"
+
+    async def test_get_status_never_opens_a_client(self) -> None:
+        assert SurrealDBConnectionManager.get_status() == "disconnected"
+        assert SurrealDBConnectionManager._cached_client() is None
+
+    async def test_get_status_reads_this_loops_ws_client(self) -> None:
+        client, state = _shared("configured")
+
+        assert SurrealDBConnectionManager.get_status() == "connected"
+        client._set_status("reconnecting")
+        assert SurrealDBConnectionManager.get_status() == "reconnecting"
+        client._set_status("disconnected")  # refused: the ORM replaces it on the next call
+        assert SurrealDBConnectionManager.get_status() == "disconnected"
+
+    async def test_get_status_of_a_cached_client_that_is_not_ws_is_connected(self) -> None:
+        loop = asyncio.get_running_loop()
+        clients = vars(default_connection_class())[_P + "clients"]
+        clients[loop] = _FakeServerClient()
+        try:
+            assert SurrealDBConnectionManager.get_status() == "connected"
+        finally:
+            clients.pop(loop, None)
+
+    async def test_the_guard_forwards_status_events_with_their_arguments(self) -> None:
+        events = _Events()
+        client, _ = _shared("configured")
+        start = len(events.seen)
+
+        client._set_status("connecting")
+        client._set_status("connected", "3.3.5")
+        client._set_status("reconnecting")
+        client._set_status("connected", "3.3.6")
+
+        assert [(event, args) for event, args, _ in events.seen[start:]] == [
+            ("connecting", ()),
+            ("connected", ("3.3.5",)),
+            ("reconnecting", ()),
+            ("connected", ("3.3.6",)),
+        ]
+
+    async def test_an_error_is_normalised_with_the_sdk_error_as_cause(self) -> None:
+        events = _Events("error")
+        client, _ = _shared("configured")
+        sdk_error = _sdk.ConnectionUnavailableError("the reconnect attempt failed")
+        other = OSError("connection refused")
+        server = RuntimeError("renewal refused")
+
+        for error in (sdk_error, other, server):
+            client._emit("error", error)
+
+        forwarded = [args[0] for _, args, _ in events.seen]
+        assert [type(error) for error in forwarded] == [
+            SurrealDbConnectionError,
+            SurrealDbConnectionError,
+            surreal_orm_lite.SurrealDbError,
+        ]
+        assert [error.__cause__ for error in forwarded] == [sdk_error, other, server]
+        assert all(isinstance(error, surreal_orm_lite.SurrealORMError) for error in forwarded)
+
+    async def test_the_disconnect_that_refuses_the_client_is_forwarded_then_nothing_more(self) -> None:
+        events = _Events()
+        client, _ = _shared("configured")
+        start = len(events.seen)
+
+        client._set_status("reconnecting")
+        client._emit("error", _sdk.ConnectionUnavailableError("attempt 1"))
+        client._set_status("disconnected")  # the SDK gave up: the guard refuses the client in this event
+        client._emit("error", _sdk.ConnectionUnavailableError("gave up"))  # the give-up's own error comes after
+        client._emit("error", RuntimeError("the renewal timer failed"))
+        client._set_status("connecting")
+
+        assert events.names(start) == ["reconnecting", "error", "disconnected"]
+
+    async def test_nothing_is_forwarded_from_a_client_the_orm_retired(self) -> None:
+        events = _Events()
+        client, _ = _shared("configured")
+        start = len(events.seen)
+        _client.refuse(client, "closed by the test")
+
+        client._set_status("reconnecting")
+        client._set_status("disconnected")
+        client._emit("error", RuntimeError("late"))
+
+        assert events.names(start) == []
+
+    async def test_the_sdk_auth_and_using_events_are_not_relayed(self) -> None:
+        events = _Events()
+        client, _ = _shared("configured")
+        start = len(events.seen)
+
+        client._emit("auth", None, None)
+        client._emit("using", "ns", "db", None)
+
+        assert events.names(start) == []
+
+    async def test_a_client_without_an_owner_forwards_nothing(self) -> None:
+        events = _Events()
+        client, _ = _guarded()
+        client._set_status("reconnecting")
+        client._emit("error", RuntimeError("x"))
+        assert events.names() == []
+
+    async def test_a_raising_or_async_listener_breaks_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        ran = asyncio.Event()
+        seen: list[str] = []
+
+        def raising() -> None:
+            raise RuntimeError("listener bug")
+
+        async def coroutine() -> None:
+            ran.set()
+
+        SurrealDBConnectionManager.on("reconnecting", raising)
+        SurrealDBConnectionManager.on("reconnecting", coroutine)
+        SurrealDBConnectionManager.on("reconnecting", lambda: seen.append("after"))
+        client, state = _shared("configured")
+
+        with caplog.at_level("ERROR", logger="surreal_orm_lite.connection_manager"):
+            client._set_status("reconnecting")
+            await asyncio.wait_for(ran.wait(), 5)
+
+        assert "listener bug" in caplog.text
+        assert seen == ["after"]
+        assert state.generation == 1 and not _client.is_retired(client)
+
+
+@pytest.mark.usefixtures("unset_default", "no_session")
+@pytest.mark.skipif(not _embedded_engine_available(), reason="the installed surrealdb SDK has no embedded engine")
+class TestEventsEmbedded:
+    """AC-15 (embedded): get_status() reports the in-process engine; on() registers and never fires."""
+
+    async def test_get_status_reports_the_engine_and_no_status_event_fires(self) -> None:
+        assert SurrealDBConnectionManager.get_status() == "disconnected", "no connection set"
+        async with embedded_database():
+            events = _Events()
+            assert SurrealDBConnectionManager.get_status() == "connected", "the block opened the engine"
+            client = await SurrealDBConnectionManager.get_client()
+            assert await _client.query(client, "RETURN 1;") == 1
+
+            assert SurrealDBConnectionManager.get_status() == "connected"
+            assert [name for name in events.names() if name != "auth"] == []
+            await SurrealDBConnectionManager.close_connection()
+            assert SurrealDBConnectionManager.get_status() == "disconnected"
+            events.close()
+
+
+@pytest.mark.usefixtures("no_session")
+class TestEventsE2E:
+    """AC-15, AC-25 (3 lines): the shared WebSocket client's events reach the connection's listeners in the SDK's
+    order; nothing comes from short-lived clients or from a client the ORM refused; get_status() follows."""
+
+    async def test_a_cut_and_reconnect_sends_reconnecting_then_connected(self) -> None:
+        async with CuttableProxy() as proxy:
+            SurrealDBConnectionManager.set_connection(proxy.url("ws"), "root", "root", "ns", "db", reconnect=_FAST)
+            events = _Events()
+            try:
+                client = await SurrealDBConnectionManager.get_client()
+                assert _collapsed(events.names()) == ["connecting", "connected"]
+                version = events.seen[1][1]
+                assert len(version) == 1 and isinstance(version[0], str)
+                assert re.match(r"\d+\.\d+\.\d+", version[0]), version
+                assert SurrealDBConnectionManager.get_status() == "connected"
+                start = len(events.seen)
+
+                proxy.cut()
+                await events.until("connected", start)
+
+                assert _collapsed(events.names(start)) == ["reconnecting", "connected"]
+                assert await _client.query(client, "RETURN 7;") == 7
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert SurrealDBConnectionManager.get_status() == "connected"
+            finally:
+                events.close()
+                await SurrealDBConnectionManager.unset_connection()
+
+    async def test_a_give_up_sends_reconnecting_errors_then_disconnected_and_nothing_from_the_refused_client(
+        self,
+    ) -> None:
+        async with CuttableProxy() as proxy:
+            SurrealDBConnectionManager.set_connection(proxy.url("ws"), "root", "root", "ns", "db", reconnect=_FAST)
+            events = _Events()
+            try:
+                client = await SurrealDBConnectionManager.get_client()
+                sdk_errors: list[BaseException] = []
+                client.subscribe("error", sdk_errors.append)
+                start = len(events.seen)
+                proxy.refuse()
+                proxy.cut()
+                await events.until("disconnected", start)
+
+                names = events.names(start)
+                assert names[0] == "reconnecting" and names[-1] == "disconnected"
+                assert set(names[1:-1]) == {"error"} and len(names) - 2 == _FAST.attempts
+                errors = [args[0] for event, args, _ in events.seen[start:] if event == "error"]
+                assert all(isinstance(error, surreal_orm_lite.SurrealORMError) for error in errors)
+                assert all(error.__cause__ is not None for error in errors)
+                assert _client.is_retired(client)
+                assert SurrealDBConnectionManager.get_status() == "disconnected"
+                assert len(sdk_errors) == len(errors) + 1, "the give-up's own error comes after the refusal"
+
+                # AC-25: the SDK's renewal timer of the refused client fires (renew_access=True) and fails against the
+                # refusal; its error is the SDK's, never the listeners'. Called directly (a private SDK method, test
+                # only): after a give-up the SDK has no socket, so its timer would not start a renewal by itself.
+                after = len(events.seen)
+                emitted = len(sdk_errors)
+                await client._renew()
+                assert len(sdk_errors) == emitted + 1
+                assert events.names(after) == []
+
+                proxy.accept()
+                fresh = await SurrealDBConnectionManager.get_client()
+                assert fresh is not client
+                assert _collapsed(events.names(after)) == ["connecting", "connected"]
+            finally:
+                events.close()
+                await SurrealDBConnectionManager.unset_connection()
+
+    async def test_a_raising_and_an_async_listener_leave_the_connection_working(self, caplog: pytest.LogCaptureFixture) -> None:
+        ran: list[str] = []
+        done = asyncio.Event()
+
+        def raising() -> None:
+            raise RuntimeError("listener bug")
+
+        async def coroutine(version: str) -> None:
+            await asyncio.sleep(0)
+            ran.append(version)
+            done.set()
+
+        async with CuttableProxy() as proxy:
+            SurrealDBConnectionManager.set_connection(proxy.url("ws"), "root", "root", "ns", "db", reconnect=_FAST)
+            events = _Events("connected")
+            unsubscribers = [
+                SurrealDBConnectionManager.on("reconnecting", raising),
+                SurrealDBConnectionManager.on("connected", coroutine),
+            ]
+            try:
+                client = await SurrealDBConnectionManager.get_client()
+                await asyncio.wait_for(done.wait(), 5)
+                done.clear()
+                start = len(events.seen)
+                with caplog.at_level("ERROR", logger="surreal_orm_lite.connection_manager"):
+                    proxy.cut()
+                    await events.until("connected", start)
+                    await asyncio.wait_for(done.wait(), 5)
+
+                assert "listener bug" in caplog.text
+                assert len(ran) >= 2 and all(isinstance(version, str) for version in ran)
+                assert await _client.query(client, "RETURN 8;") == 8
+                assert await SurrealDBConnectionManager.get_client() is client
+            finally:
+                for unsubscribe in unsubscribers:
+                    unsubscribe()
+                events.close()
+                await SurrealDBConnectionManager.unset_connection()
+
+    async def test_unsubscribed_listeners_receive_nothing(self) -> None:
+        async with CuttableProxy() as proxy:
+            SurrealDBConnectionManager.set_connection(proxy.url("ws"), "root", "root", "ns", "db", reconnect=_FAST)
+            events = _Events()
+            gone = _Events()
+            gone.close()
+            try:
+                await SurrealDBConnectionManager.get_client()
+                start = len(events.seen)
+                proxy.cut()
+                await events.until("connected", start)
+                assert gone.seen == []
+            finally:
+                events.close()
+                await SurrealDBConnectionManager.unset_connection()
+
+    async def test_listeners_registered_before_any_client_hear_a_client_of_another_loop(self) -> None:
+        async with CuttableProxy() as proxy:
+            SurrealDBConnectionManager.set_connection(proxy.url("ws"), "root", "root", "ns", "db", reconnect=_FAST)
+            events = _Events()
+            assert SurrealDBConnectionManager._cached_client() is None
+            outcome: list[Any] = []
+
+            async def on_another_loop() -> None:
+                client = await SurrealDBConnectionManager.get_client()
+                try:
+                    outcome.append(await _client.query(client, "RETURN 9;"))
+                    outcome.append(SurrealDBConnectionManager.get_status())
+                finally:
+                    await SurrealDBConnectionManager.close_connection()
+
+            try:
+                thread = threading.Thread(target=lambda: asyncio.run(on_another_loop()))
+                thread.start()
+                await asyncio.to_thread(thread.join, 30)
+                assert not thread.is_alive()
+
+                assert outcome == [9, "connected"]
+                assert SurrealDBConnectionManager.get_status() == "disconnected", "this loop has no client"
+                other = [(event, ident) for event, _, ident in events.seen]
+                assert _collapsed([event for event, _ in other])[:2] == ["connecting", "connected"]
+                assert {ident for _, ident in other} == {thread.ident}
+            finally:
+                events.close()
+                await SurrealDBConnectionManager.unset_connection()
+
+    async def test_the_stored_session_changes_reach_the_listeners_once_each(self) -> None:
+        async with _exchange_server("ws", reconnect=_FAST) as (_proxy, _client_, _refreshable):
+            events = _Events("auth")
+
+            await _record_user(store=True)
+            stored = _stored()
+            assert [args for _, args, _ in events.seen] == [(stored,)]
+            SurrealDBConnectionManager.clear_session()
+
+            assert [args for _, args, _ in events.seen] == [(stored,), (None,)]
+            events.close()
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_a_signin_exchange_and_an_ephemeral_client_send_no_status_event(self, scheme: str) -> None:
+        async with _exchange_server(scheme, reconnect=_FAST) as (_proxy, _client_, _refreshable):
+            events = _Events(*_STATUS_EVENTS, "error")
+
+            await _record_user(store=False)
+            async with SurrealDBConnectionManager.ephemeral_client() as other:
+                assert other is not await SurrealDBConnectionManager.get_client()  # opened: anonymous, nothing to ask
+
+            assert events.names() == []
+            assert SurrealDBConnectionManager.get_status() == "connected"
+            events.close()
+
+    async def test_get_status_over_http_is_connected_once_a_client_is_cached(self) -> None:
+        async with _exchange_server("http") as (_proxy, client, _refreshable):
+            events = _Events(*_STATUS_EVENTS)
+            assert SurrealDBConnectionManager.get_status() == "connected"
+            await SurrealDBConnectionManager.close_connection()
+            assert SurrealDBConnectionManager.get_status() == "disconnected"
+            assert events.names() == [], "an HTTP client has no status events"
+            events.close()

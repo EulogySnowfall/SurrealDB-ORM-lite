@@ -85,8 +85,8 @@ from ._sdk import (
     parse_query_error,
     parse_rpc_error,
 )
-from .exceptions import SurrealDbConnectionError, SurrealDbError
-from .resilience import IdentityStamp, StampKind, identity_key, key_hash
+from .exceptions import SurrealDbConnectionError, SurrealDbError, SurrealORMError
+from .resilience import ConnectionStatus, IdentityStamp, StampKind, identity_key, key_hash
 
 __all__ = [
     "ClientState",
@@ -97,6 +97,7 @@ __all__ = [
     "connection_error",
     "create",
     "delete",
+    "event_error",
     "generation",
     "guard",
     "in_flight",
@@ -121,6 +122,7 @@ __all__ = [
     "retire",
     "select",
     "state_of",
+    "status_of",
     "track",
     "update",
     "upsert",
@@ -235,6 +237,28 @@ def connection_error(exc: BaseException, *, may_have_run: bool = False) -> Surre
         retryable = exc.status in _RETRYABLE_HTTP_STATUSES
     error.retryable = retryable
     error.may_have_run = may_have_run
+    return error
+
+
+def event_error(exc: BaseException) -> SurrealORMError:
+    """The ORM error an SDK ``"error"`` event's *exc* becomes for the connection's ``on("error")`` listeners, with
+    *exc* as its ``__cause__``.
+
+    A transport error or a response the SDK cannot read (a failed reconnect attempt) is a ``SurrealDbConnectionError``
+    (:func:`connection_error`), and so is an ``OSError`` (a socket that could not be opened); any other error (the
+    server refusing a renewal, a live query not restarted) a ``SurrealDbError`` quoting it. An ORM error is kept.
+    """
+    if isinstance(exc, SurrealORMError):
+        return exc
+    error: SurrealORMError
+    if isinstance(exc, TransportError | UnexpectedResponseError):
+        error = connection_error(exc)
+    elif isinstance(exc, OSError):
+        error = SurrealDbConnectionError(str(exc))
+        error.retryable = True
+    else:
+        error = SurrealDbError(str(exc))
+    error.__cause__ = exc
     return error
 
 
@@ -609,6 +633,10 @@ class GuardOwner(Protocol):
         """*client*'s identity was confirmed after a reconnect."""
         ...  # pragma: no cover
 
+    def _guard_event(self, event: str, args: tuple[Any, ...]) -> None:
+        """Announce the client's *event* to the connection's ``on()`` listeners, with *args*."""
+        ...  # pragma: no cover
+
 
 def _copy_error(error: BaseException) -> BaseException:
     """A copy of *error* to raise in one more task: the same class, message, attributes and cause, no traceback."""
@@ -656,22 +684,50 @@ class _Guard(ClientState):
             with contextlib.suppress(Exception):
                 observer(event)
 
+    def _forwards(self) -> bool:
+        """Whether the client's events reach its connection's ``on()`` listeners now: never from a client that
+        refuses its requests (retired by the ORM, or refused after a drop), nor without an owner."""
+        client = self._client()
+        return self._owner is not None and client is not None and not is_retired(client)
+
+    def _forward(self, event: str, *args: Any) -> None:
+        """Announce *event* to the owner connection's ``on()`` listeners (which log and ignore what they raise)."""
+        owner = None if self._owner is None else self._owner()
+        if owner is not None:
+            owner._guard_event(event, args)
+
+    def on_connecting(self) -> None:
+        """The SDK's ``connecting`` event: it opens a socket."""
+        if self._forwards():
+            self._forward("connecting")
+
     def on_reconnecting(self) -> None:
         """The SDK's ``reconnecting`` event: the reader stopped and the SDK replays the session."""
+        forwards = self._forwards()
         self.drops += 1
         self.generation += 1
         self.seen = []
         self.reconnecting = True
+        if forwards:
+            self._forward("reconnecting")
         self._notify("reconnecting")
 
-    def on_connected(self, *_version: Any) -> None:
+    def on_connected(self, *version: Any) -> None:
         """The SDK's ``connected`` event (not a signal of anything: the SDK sends it again for one connection)."""
+        forwards = self._forwards()
         self.reconnecting = False
+        if forwards:
+            self._forward("connected", *version)
         self._notify("connected")
 
     def on_disconnected(self) -> None:
         """The SDK's ``disconnected`` event: the reader stopped and nothing replays the connection (the SDK's
-        reconnect is off, or it gave up), or the client was closed."""
+        reconnect is off, or it gave up), or the client was closed.
+
+        Announced to the listeners when the client did not refuse its requests before this event: the refusal the
+        event itself installs ends what the listeners hear of the client (the give-up's own ``"error"``, which the SDK
+        sends next, and its renewal timer's failures)."""
+        forwards = self._forwards()
         self.drops += 1
         client = self._client()
         if client is not None:
@@ -679,7 +735,15 @@ class _Guard(ClientState):
             # did not set up. A deliberate retirement keeps its reason.
             refuse(client, self.dropped, retryable=True)
         self.reconnecting = False
+        if forwards:
+            self._forward("disconnected")
         self._notify("disconnected")
+
+    def on_error(self, exc: BaseException) -> None:
+        """The SDK's ``error`` event (a failed reconnect attempt or renewal): announced as an ORM error
+        (:func:`event_error`)."""
+        if self._forwards():
+            self._forward("error", event_error(exc))
 
     def on_auth(self, tokens: Any, session_id: Any = None) -> None:
         """The SDK's ``auth`` event: an identity it noted on a session. Recorded for the client's own session only;
@@ -806,6 +870,10 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: 
       reconnect whose check failed raises the check's outcome;
     - a request let through is marked as handed to the transport (``may_have_run``, :func:`_sdk_call`).
 
+    The client's status events and errors are announced to the *owner* connection's ``on()`` listeners
+    (``GuardOwner._guard_event``) until the client refuses its requests; its SDK ``"auth"`` and ``"using"`` events
+    never are (the connection announces the changes of its stored session itself).
+
     A no-op for an object that is not an SDK WebSocket client (fakes, HTTP, the embedded engine), like
     :func:`refuse`.
 
@@ -820,9 +888,11 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: 
         return None
     state = _Guard(client, sdk_reconnect=sdk_reconnect, epoch=epoch, dropped=dropped, owner=owner)
     client._orm_guard = state  # type: ignore[attr-defined]
+    client.subscribe("connecting", state.on_connecting)
     client.subscribe("reconnecting", state.on_reconnecting)
     client.subscribe("connected", state.on_connected)
     client.subscribe("disconnected", state.on_disconnected)
+    client.subscribe("error", state.on_error)
     client.subscribe("auth", state.on_auth)
     # The class's connect, called with the client: a bound method kept here would keep the client alive.
     original = type(client).connect
@@ -864,6 +934,18 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: 
 
     client.connect = gated  # type: ignore[method-assign]
     return state
+
+
+def status_of(client: Any) -> ConnectionStatus:
+    """Where the cached *client* is (``get_status()``): ``"disconnected"`` once it refuses its requests, a WebSocket
+    client's SDK status, else ``"connected"`` (an HTTP client holds no connection between its requests, the embedded
+    engine runs in the process)."""
+    if is_retired(client):
+        return "disconnected"
+    if SdkAsyncWsConnection is not None and isinstance(client, SdkAsyncWsConnection):
+        status: ConnectionStatus = client.status
+        return status
+    return "connected"
 
 
 def replays(client: Any) -> bool:

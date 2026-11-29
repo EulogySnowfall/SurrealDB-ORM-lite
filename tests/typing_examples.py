@@ -8,7 +8,7 @@ Deliberately named ``typing_examples`` rather than ``test_*`` so pytest does not
 the assertions here are made by mypy, not at runtime.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, assert_type
@@ -28,6 +28,8 @@ from surreal_orm_lite import (
     BoundIncluded,
     Computed,
     ConnectionConfig,
+    ConnectionEvent,
+    ConnectionStatus,
     Count,
     DatabaseIntrospector,
     Duration,
@@ -889,3 +891,23 @@ def authentication_error_tokens(error: SurrealDbAuthenticationError) -> AuthToke
     assert_type(error.tokens, AuthTokens | None)
     tokens: AuthTokens | None = error.tokens
     return tokens
+
+
+def connection_status_and_events() -> Callable[[], None]:
+    """v0.51.0: ``get_status()`` answers a ``ConnectionStatus``; ``on()`` takes a ``ConnectionEvent`` and returns the
+    function that unregisters the listener."""
+    assert_type(SurrealDBConnectionManager.get_status(), ConnectionStatus)
+    status: ConnectionStatus = SurrealDBConnectionManager.get_status()
+    event: ConnectionEvent = "reconnecting"
+
+    def on_connected(server_version: str) -> None:
+        print(status, server_version)
+
+    async def on_auth(tokens: AuthTokens | None) -> None:
+        print(tokens is None)
+
+    SurrealDBConnectionManager.on(event, lambda: None)
+    SurrealDBConnectionManager.on("auth", on_auth)
+    stop = SurrealDBConnectionManager.on("connected", on_connected)
+    assert_type(stop, Callable[[], None])
+    return stop

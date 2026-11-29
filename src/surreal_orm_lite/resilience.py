@@ -4,6 +4,9 @@
 to :meth:`SurrealDBConnectionManager.set_connection` or :meth:`~SurrealDBConnectionManager.add_connection`
 (``reconnect=``), and read back from :meth:`~SurrealDBConnectionManager.get_config`.
 
+:data:`ConnectionStatus` and :data:`ConnectionEvent` name what :meth:`SurrealDBConnectionManager.get_status` answers
+and the events :meth:`~SurrealDBConnectionManager.on` takes (:data:`CONNECTION_EVENTS`).
+
 Internal helpers of the connection manager live here too: the **identity key** of a token (:func:`identity_key`,
 :func:`key_hash`), the **identity stamp** a client carries (:class:`IdentityStamp`) and the call of a connection's
 event listeners (:func:`call_listeners`).
@@ -23,7 +26,18 @@ from typing import Any, Literal, NamedTuple
 
 from ._sdk import ReconnectOptions
 
-__all__ = ["ReconnectPolicy"]
+__all__ = ["CONNECTION_EVENTS", "ConnectionEvent", "ConnectionStatus", "ReconnectPolicy"]
+
+#: Where a connection's client is (:meth:`SurrealDBConnectionManager.get_status`): the SDK's status names.
+ConnectionStatus = Literal["disconnected", "connecting", "reconnecting", "connected"]
+
+#: The events :meth:`SurrealDBConnectionManager.on` takes: the SDK's status events and ``"error"``, forwarded from a
+#: connection's shared WebSocket clients, and ``"auth"``, announced by the ORM when the stored session changes. The
+#: SDK's ``"using"`` is not one of them (the ORM selects the namespace and database itself).
+ConnectionEvent = Literal["connecting", "connected", "reconnecting", "disconnected", "error", "auth"]
+
+#: Every :data:`ConnectionEvent`, in the SDK's order.
+CONNECTION_EVENTS: tuple[ConnectionEvent, ...] = ("connecting", "connected", "reconnecting", "disconnected", "error", "auth")
 
 #: What the connection manager put on a client when it stamped it: the configured identity (``set_connection()``'s
 #: user), the stored session, or an identity set with ``store=False``.
