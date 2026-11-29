@@ -47,7 +47,7 @@ from surreal_orm_lite.auth import AuthTokens
 from surreal_orm_lite.exceptions import SurrealDbAuthenticationError, SurrealDbConnectionError
 from surreal_orm_lite.testing import embedded_database
 from tests._proxy import CuttableProxy
-from tests.conftest import default_connection_class, orm_client
+from tests.conftest import _ws_url, default_connection_class, orm_client
 from tests.test_embedded import _embedded_engine_available
 
 #: The prefix of the manager's name-mangled private attributes.
@@ -4575,3 +4575,65 @@ class TestStoredRenewalExpiryE2E:
                 assert first.refresh is not None
         finally:
             await _drop_renew_access()
+
+
+# ==================== Live queries next to an HTTP default connection (E2E) ====================
+
+
+_COMPANION_TABLE = "ResCompanion"
+
+
+class ResCompanion(BaseSurrealModel):
+    model_config = surreal_orm_lite.SurrealConfigDict(table_name=_COMPANION_TABLE, connection="res_live")
+
+    id: str
+    n: int = 0
+
+
+@pytest.mark.usefixtures("no_session", "fast_streams")
+class TestHttpDefaultLiveCompanionE2E:
+    """AC-16 (#335): with an HTTP default connection, the models streamed live ride a WebSocket connection of their
+    own, which survives a drop while the default connection keeps writing over HTTP."""
+
+    @pytest.mark.parametrize("routing", ["model", "using"])
+    async def test_a_live_stream_on_a_websocket_companion_survives_a_cut(self, routing: str) -> None:
+        manager = SurrealDBConnectionManager
+        async with orm_client(_COMPANION_TABLE) as root:
+            await _client.query(root, f"DEFINE TABLE {_COMPANION_TABLE} SCHEMALESS PERMISSIONS FULL;")
+            http_url = _ws_url().replace("ws://", "http://").removesuffix("/rpc")
+            try:
+                async with CuttableProxy() as proxy:
+                    manager.set_connection(http_url, "root", "root", "ns", "db")
+                    manager.add_connection(
+                        "res_live",
+                        url=proxy.url("ws"),
+                        user="root",
+                        password="root",
+                        namespace="ns",
+                        database="db",
+                        reconnect=_FAST,
+                    )
+                    live_client = await manager.get_client("res_live")
+                    watch = _Watch(live_client)
+                    context = manager.using("res_live") if routing == "using" else contextlib.nullcontext()
+                    async with context, ResCompanion.objects().live() as stream:  # type: ignore[attr-defined]
+                        old = stream.live_id
+                        await watch.cut(proxy)
+                        default = await manager.get_client()
+                        # The default connection keeps writing over HTTP during the outage.
+                        await _client.create(default, _sdk.RecordID(_COMPANION_TABLE, "during"), {"n": 1})
+                        await _moved(stream, old)
+                        await _client.create(default, _sdk.RecordID(_COMPANION_TABLE, "after"), {"n": 2})
+                        seen: list[str] = []
+                        while "after" not in seen:
+                            seen.append((await _next(stream)).record_id.split(":", 1)[-1])
+                        assert await manager.get_client("res_live") is live_client
+                        assert manager.get_status() == "connected"
+                    async with manager.using("res_live"):
+                        assert manager.get_status() == "connected"
+                    rows = await _client.query(default, f"SELECT VALUE record::id(id) FROM {_COMPANION_TABLE};")
+                    assert sorted(rows) == ["after", "during"]
+            finally:
+                with contextlib.suppress(ValueError):
+                    await manager.remove_connection("res_live")
+                manager.set_connection(_ws_url(), "root", "root", "ns", "db")  # for the table's removal
