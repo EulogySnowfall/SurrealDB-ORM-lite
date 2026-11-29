@@ -5223,6 +5223,8 @@ class TestMultiDatabaseDocs:
                 "## Context Manager",
                 "## Connections and event loops",
                 "## 30. Multiple databases (`add_connection()`, `using()`)",
+                # v0.51.0
+                "## 42. Connection resilience (reconnect, token renewal, status and events)",
             ],
         )
         assert_manual_order(
