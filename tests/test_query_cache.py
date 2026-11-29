@@ -2832,7 +2832,8 @@ _CLASSIFIED: dict[type, dict[str, frozenset[str]]] = {
     },
     AuthenticatedUserMixin: {
         "invalidating writes": _INVALIDATING_WRITES[AuthenticatedUserMixin],
-        "identity": frozenset({"signin", "authenticate", "refresh"}),
+        # v0.51.0: refresh_access_token() is refresh(), the full SurrealDB-ORM's name.
+        "identity": frozenset({"signin", "authenticate", "refresh", "refresh_access_token"}),
     },
     QuerySet: {
         # v0.37.0: hybrid_search() reads through _run_compiled(), as exec() does, so cache() serves it.
@@ -2845,7 +2846,8 @@ _CLASSIFIED: dict[type, dict[str, frozenset[str]]] = {
     },
     SurrealDBConnectionManager: {
         "invalidating writes": _INVALIDATING_WRITES[SurrealDBConnectionManager],
-        "identity": frozenset({"signin", "authenticate", "invalidate"}),
+        # v0.51.0: refresh_tokens() and revoke_tokens() change the stored session, never a row.
+        "identity": frozenset({"signin", "authenticate", "invalidate", "refresh_tokens", "revoke_tokens"}),
         "raw, refused or not cached": frozenset({"call_function"}),
         # v0.35.0: remove_analyzer() succeeds only when no index uses the analyzer, so no read changes.
         "DDL that changes no row": frozenset(
