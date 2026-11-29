@@ -911,3 +911,19 @@ def connection_status_and_events() -> Callable[[], None]:
     stop = SurrealDBConnectionManager.on("connected", on_connected)
     assert_type(stop, Callable[[], None])
     return stop
+
+
+async def auth_result_and_token_operations() -> None:
+    """v0.51.0: ``AuthResult`` unpacks and indexes as the full SurrealDB-ORM's ``(user, token)`` pair and reads its
+    tokens as properties; ``refresh_access_token()`` answers an ``AuthResult`` of the model; the manager's token
+    operations."""
+    user, token = await AuthenticatedUserMixin.signin(email="a@b.c", password="p")
+    print(user, token)
+    result = await AuthenticatedUserMixin.signup(email="a@b.c", password="p")
+    first = result[0]
+    print(first, len(result), list(result))
+    assert_type(result.token, str)
+    assert_type(result.refresh_token, str | None)
+    assert_type(await AuthenticatedUserMixin.refresh_access_token("r"), AuthResult[AuthenticatedUserMixin])
+    assert_type(await SurrealDBConnectionManager.refresh_tokens(), AuthTokens)
+    await SurrealDBConnectionManager.revoke_tokens()

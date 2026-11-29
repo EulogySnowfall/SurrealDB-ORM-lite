@@ -27,6 +27,7 @@ there).
 import logging
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
@@ -150,10 +151,57 @@ class AuthResult(Generic[_M]):
     delegating to :class:`AuthTokens`. It does not redact ``user``: that renders the model's own
     repr, so the password field's stored hash is visible there. A hash is not a plaintext, but
     do not treat this repr as safe to publish wholesale.
+
+    ``token`` and ``refresh_token`` read ``tokens.access`` and ``tokens.refresh`` (v0.51.0, the full
+    SurrealDB-ORM's names). The result is also **backward-compatible** with the full ORM's
+    ``tuple[User, str]``: it unpacks, indexes and sizes as the pair ``(user, access token)``::
+
+        # Recommended
+        result = await User.signin(email="a@b.com", password="secret")
+        result.user           # User instance
+        result.token          # JWT access token
+        result.refresh_token  # refresh token (SurrealDB 3.x, WITH REFRESH), else None
+
+        # Backward-compatible (as the full SurrealDB-ORM)
+        user, token = await User.signin(email="a@b.com", password="secret")
+
+    ``result[0]`` is the user and ``result[1]`` the access token; any other index raises
+    :class:`IndexError`. Unlike the repr, ``list(result)`` and ``result[1]`` hold the access token
+    **in clear**: do not log them.
     """
 
     user: _M
     tokens: AuthTokens
+
+    @property
+    def token(self) -> str:
+        """The JWT access token (``tokens.access``)."""
+        return self.tokens.access
+
+    @property
+    def refresh_token(self) -> str | None:
+        """The refresh token (``tokens.refresh``): SurrealDB 3.x with ``WITH REFRESH``, else ``None``."""
+        return self.tokens.refresh
+
+    def __iter__(self) -> Iterator[Any]:
+        """Yield ``user``, then the access token: ``user, token = result``."""
+        yield self.user
+        yield self.tokens.access
+
+    def __getitem__(self, index: int) -> Any:
+        """``result[0]`` is the user, ``result[1]`` the access token.
+
+        :raises IndexError: for any other index, negative indexes and slices included.
+        """
+        if index == 0:
+            return self.user
+        if index == 1:
+            return self.tokens.access
+        raise IndexError(f"AuthResult index out of range: {index}")
+
+    def __len__(self) -> int:
+        """2: the result sizes as the pair ``(user, access token)``."""
+        return 2
 
 
 class AuthenticatedUserMixin:
@@ -1144,3 +1192,22 @@ class AuthenticatedUserMixin:
         return await cls._exchange(
             action="signin", payload_kwargs={"refresh": refresh_token}, bind=bind, manager=manager, label="refresh"
         )
+
+    @classmethod
+    async def refresh_access_token(cls, refresh_token: str) -> "AuthResult[Self]":
+        """Exchange a refresh token for a new access token and a new refresh token — **SurrealDB 3.x only**.
+
+        The full SurrealDB-ORM's name for :meth:`refresh` (v0.51.0)::
+
+            result = await User.refresh_access_token(stored_refresh_token)
+            result.token, result.refresh_token   # the new pair: persist the refresh token
+
+        It is exactly ``refresh(refresh_token)``: the exchange runs on a short-lived connection of its
+        own, and the shared connection's identity is unchanged (``bind=`` stays available on
+        :meth:`refresh` only). The refresh token passed in is spent.
+
+        Raises:
+            TypeError, ValueError, SurrealDbAuthenticationError, SurrealDbError: as :meth:`refresh`, in
+                the same cases (SurrealDB 2.x has no refresh tokens: the call fails as there).
+        """
+        return await cls.refresh(refresh_token)

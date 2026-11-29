@@ -1,6 +1,8 @@
 """Model-level authentication — AuthenticatedUserMixin (v0.17.0)."""
 
 import contextlib
+import dataclasses
+import inspect
 import logging
 import os
 import traceback
@@ -752,6 +754,163 @@ class TestPublicExports:
         result = AuthResult(user="whatever", tokens=AuthTokens(access="secret-jwt", refresh="r"))
         assert "secret-jwt" not in repr(result)
         assert "<redacted>" in repr(result)
+
+
+class TestAuthResultTupleCompat:
+    """``AuthResult`` reads as the full SurrealDB-ORM's: ``token``/``refresh_token`` properties, and the
+    ``(user, access token)`` pair it unpacks and indexes as (v0.51.0)."""
+
+    @staticmethod
+    def _result(refresh: str | None = "the-refresh-token") -> AuthResult[Any]:
+        return AuthResult(user=object(), tokens=AuthTokens(access="the-access-jwt", refresh=refresh))
+
+    def test_token_and_refresh_token_read_the_tokens(self) -> None:
+        result = self._result()
+        assert result.token == result.tokens.access == "the-access-jwt"
+        assert result.refresh_token == result.tokens.refresh == "the-refresh-token"
+        assert self._result(refresh=None).refresh_token is None
+
+    def test_the_properties_are_read_only(self) -> None:
+        result = self._result()
+        with pytest.raises(AttributeError):
+            result.token = "other"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            result.refresh_token = "other"  # type: ignore[misc]
+
+    def test_it_unpacks_as_user_then_access_token(self) -> None:
+        result = self._result()
+        user, token = result
+        assert user is result.user
+        assert token == result.tokens.access
+
+    def test_it_indexes_and_sizes_as_a_pair(self) -> None:
+        result = self._result()
+        assert result[0] is result.user
+        assert result[1] == result.tokens.access
+        assert len(result) == 2
+        assert list(result) == [result.user, result.tokens.access]
+
+    @pytest.mark.parametrize("index", [2, -1, slice(0, 1)], ids=["two", "negative", "slice"])
+    def test_any_other_index_raises_the_full_orm_error(self, index: Any) -> None:
+        with pytest.raises(IndexError) as caught:
+            self._result()[index]
+        assert str(caught.value) == f"AuthResult index out of range: {index}"
+
+    def test_repr_still_redacts_the_tokens(self) -> None:
+        text = repr(self._result())
+        assert "the-access-jwt" not in text
+        assert "the-refresh-token" not in text
+
+    def test_fields_and_equality_are_unchanged(self) -> None:
+        user = object()
+        tokens = AuthTokens(access="a", refresh="r")
+        assert [field.name for field in dataclasses.fields(AuthResult)] == ["user", "tokens"]
+        assert AuthResult(user=user, tokens=tokens) == AuthResult(user=user, tokens=AuthTokens(access="a", refresh="r"))
+        assert AuthResult(user=user, tokens=tokens) != AuthResult(user=user, tokens=AuthTokens(access="a"))
+
+
+class TestRefreshAccessToken:
+    """``refresh_access_token()`` has the full SurrealDB-ORM's signature and is ``refresh()`` (v0.51.0)."""
+
+    def test_the_signature_is_the_full_orm_one(self) -> None:
+        signature = inspect.signature(E2EUser.refresh_access_token)
+        assert list(signature.parameters) == ["refresh_token"]
+        parameter = signature.parameters["refresh_token"]
+        assert parameter.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+        assert parameter.default is inspect.Parameter.empty
+        assert parameter.annotation in (str, "str")
+        assert signature.return_annotation == "AuthResult[Self]"
+        assert inspect.iscoroutinefunction(E2EUser.refresh_access_token)
+
+    async def test_it_delegates_to_refresh(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[tuple[Any, ...]] = []
+        sentinel = AuthResult(user=object(), tokens=AuthTokens(access="a"))
+
+        async def refresh(cls: Any, refresh_token: str, *, bind: bool = False) -> Any:
+            calls.append((cls, refresh_token, bind))
+            return sentinel
+
+        monkeypatch.setattr(E2EUser, "refresh", classmethod(refresh))
+        assert await E2EUser.refresh_access_token("a-refresh-token") is sentinel
+        assert calls == [(E2EUser, "a-refresh-token", False)]
+
+
+class TestRefreshAccessTokenE2E:
+    @pytest.mark.asyncio
+    async def test_it_renews_and_rotates_like_refresh(self) -> None:
+        class RenewedUser(AuthenticatedUserMixin, BaseSurrealModel):
+            model_config = SurrealConfigDict(access_name="e2e_refresh_access", with_refresh=True)
+            id: str | None = None
+            email: str
+            password: str
+
+        _connect()
+        try:
+            try:
+                await RenewedUser.define_access()
+            except SurrealDbError as exc:
+                pytest.skip(f"WITH REFRESH requires SurrealDB 3.x: {exc}")
+            created = await RenewedUser.signup(email=_unique_email(), password=AUTH_PASSWORD)
+            assert created.refresh_token is not None
+
+            renewed = await RenewedUser.refresh_access_token(created.refresh_token)
+
+            assert isinstance(renewed, AuthResult)
+            assert isinstance(renewed.user, RenewedUser)
+            assert renewed.user.get_id() == created.user.get_id()
+            assert renewed.token == renewed.tokens.access
+            assert renewed.refresh_token == renewed.tokens.refresh
+            assert renewed.refresh_token is not None and renewed.refresh_token != created.refresh_token
+            with pytest.raises(SurrealDbAuthenticationError):
+                await RenewedUser.refresh_access_token(created.refresh_token)
+        finally:
+            with contextlib.suppress(Exception):
+                client = await SurrealDBConnectionManager.get_client()
+                await client.query("REMOVE ACCESS e2e_refresh_access ON DATABASE;", {})
+                await client.query("REMOVE TABLE RenewedUser;", {})
+            await SurrealDBConnectionManager.unset_connection()
+
+    @pytest.mark.asyncio
+    async def test_a_refused_token_raises_as_refresh_does(self) -> None:
+        """Every line: 3.x/4.x refuse the token, 2.x has no refresh tokens at all; both methods say the same."""
+
+        class RefusedUser(AuthenticatedUserMixin, BaseSurrealModel):
+            model_config = SurrealConfigDict(access_name="e2e_refresh_refused", with_refresh=True)
+            id: str | None = None
+            email: str
+            password: str
+
+        _connect()
+        try:
+            with contextlib.suppress(SurrealDbError):
+                await RefusedUser.define_access()
+            with pytest.raises(SurrealDbAuthenticationError) as by_refresh:
+                await RefusedUser.refresh("not-a-refresh-token")
+            with pytest.raises(SurrealDbAuthenticationError) as by_alias:
+                await RefusedUser.refresh_access_token("not-a-refresh-token")
+            assert type(by_alias.value) is type(by_refresh.value)
+            assert str(by_alias.value) == str(by_refresh.value)
+        finally:
+            with contextlib.suppress(Exception):
+                client = await SurrealDBConnectionManager.get_client()
+                await client.query("REMOVE ACCESS IF EXISTS e2e_refresh_refused ON DATABASE;", {})
+                await client.query("REMOVE TABLE IF EXISTS RefusedUser;", {})
+            await SurrealDBConnectionManager.unset_connection()
+
+
+class TestAuthResultUnpackingE2E:
+    @pytest.mark.asyncio
+    async def test_user_and_token_unpack_from_signin(self) -> None:
+        async with auth_model() as model:
+            email = _unique_email()
+            created = await model.signup(email=email, password=AUTH_PASSWORD)
+
+            user, token = await model.signin(email=email, password=AUTH_PASSWORD)
+
+            assert isinstance(user, model)
+            assert user.get_id() == created.user.get_id()
+            assert isinstance(token, str) and token
+            assert (await model.authenticate(token)).get_id() == created.user.get_id()
 
 
 class TestAuthValidation:

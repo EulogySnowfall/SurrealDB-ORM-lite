@@ -120,6 +120,7 @@ __all__ = [
     "refuse_on_drop",
     "replays",
     "retire",
+    "revoke",
     "select",
     "state_of",
     "status_of",
@@ -272,6 +273,15 @@ async def refresh(client: Any, access: str, refresh_token: str) -> Any:
     shared client ever holds a refresh token. The refresh token is spent once the server answers.
     """
     return await _sdk_call(client, lambda c: c.refresh(Tokens(access=access, refresh=refresh_token)))
+
+
+async def revoke(client: Any, access: str, refresh_token: str) -> None:
+    """Revoke *refresh_token* (paired with *access*) on *client*, so the server never exchanges it again.
+
+    Only the connection manager's :meth:`~surreal_orm_lite.SurrealDBConnectionManager.revoke_tokens` calls it, on a
+    short-lived anonymous client, as :func:`refresh` does.
+    """
+    await _sdk_call(client, lambda c: c.revoke(Tokens(access=access, refresh=refresh_token)))
 
 
 # --- interactive transactions ---------------------------------------------------------------------

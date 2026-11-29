@@ -663,9 +663,11 @@ class _FakeRefresher:
     """The short-lived client ``_renew_stored`` exchanges the refresh token on: counts the exchanges, waits for
     ``release`` when asked to, then answers ``answer`` (a pair) or raises it (an exception)."""
 
-    def __init__(self, answer: Any, *, hold: bool = False, before_answer: Any = None) -> None:
+    def __init__(self, answer: Any, *, hold: bool = False, before_answer: Any = None, revoke_answer: Any = None) -> None:
         self.answer = answer
+        self.revoke_answer = revoke_answer
         self.calls: list[Any] = []
+        self.revoked: list[Any] = []
         self.started = threading.Event()
         self.release = threading.Event()
         if not hold:
@@ -684,6 +686,15 @@ class _FakeRefresher:
         if isinstance(self.answer, BaseException):
             raise self.answer
         return self.answer
+
+    async def revoke(self, tokens: Any) -> None:
+        with self.lock:
+            self.revoked.append(tokens)
+        self.started.set()
+        while not self.release.is_set():
+            await asyncio.sleep(0.005)
+        if isinstance(self.revoke_answer, BaseException):
+            raise self.revoke_answer
 
 
 @pytest.fixture
@@ -844,6 +855,214 @@ class TestRenewStored:
         refresher.release.set()
         assert await owner == _NEW
         assert _stored() == _NEW
+
+
+class _CarriedClient:
+    """This loop's cached client, as far as ``refresh_tokens()`` looks at it: what it was authenticated with."""
+
+    def __init__(self) -> None:
+        self.authenticated: list[str] = []
+
+    async def authenticate(self, token: str) -> None:
+        self.authenticated.append(token)
+
+
+@pytest.fixture
+def cached_client() -> Iterator[Any]:
+    """Cache a :class:`_CarriedClient` for this event loop on the default connection; returns a function that stamps
+    it as *kind* and returns it."""
+    default = default_connection_class()
+    clients = vars(default)[_P + "clients"]
+    loop = asyncio.get_event_loop()
+    saved = clients.get(loop)
+
+    def install(kind: resilience.StampKind) -> _CarriedClient:
+        client = _CarriedClient()
+        clients[loop] = client
+        SurrealDBConnectionManager._stamp_identity(client, replayable=kind != "unstored", kind=kind)
+        return client
+
+    yield install
+    if saved is None:
+        clients.pop(loop, None)
+    else:
+        clients[loop] = saved
+
+
+def _pair(tokens: Any) -> tuple[Any, Any]:
+    return (tokens.access, tokens.refresh)
+
+
+class TestTokenOperations:
+    """``refresh_tokens()`` and ``revoke_tokens()`` act on the stored session through its one owner (AC-13, AC-22)."""
+
+    @pytest.fixture(autouse=True)
+    def _unreachable(self, unset_default: None) -> None:
+        """A server URL nothing listens on: the short-lived client is the fake, nothing else is opened."""
+        SurrealDBConnectionManager.set_connection(_UNREACHABLE, "root", "root", "ns", "db")
+
+    async def test_refresh_tokens_renews_stores_announces_and_returns_the_pair(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(_sdk.Tokens(_NEW.access, _NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        events = _auth_events()
+        assert await SurrealDBConnectionManager.refresh_tokens() == _NEW
+        assert [_pair(tokens) for tokens in refresher.calls] == [_pair(_SPENT)]
+        assert _stored() == _NEW
+        assert events == [_NEW]
+
+    @pytest.mark.parametrize("kind", ["stored", "unstored", "configured"])
+    async def test_only_a_client_carrying_the_stored_session_takes_the_new_access_token(
+        self, fake_refresher: Any, cached_client: Any, kind: resilience.StampKind
+    ) -> None:
+        spent = AuthTokens(_record_token(), "first-refresh")
+        renewed = AuthTokens(_record_token(iat=9000, exp=12600, jti="second"), "second-refresh")
+        fake_refresher(_FakeRefresher(_sdk.Tokens(renewed.access, renewed.refresh)))
+        SurrealDBConnectionManager._set_stored(spent)
+        client = cached_client(kind)
+        before = SurrealDBConnectionManager._identity_of(client)
+        assert await SurrealDBConnectionManager.refresh_tokens() == renewed
+        stamp = SurrealDBConnectionManager._identity_of(client)
+        if kind == "stored":
+            assert client.authenticated == [renewed.access]
+            assert stamp is not None and before is not None
+            assert stamp.kind == "stored" and stamp.serial != before.serial
+            assert stamp.same_identity(before), "a renewal is not an identity change"
+        else:
+            assert client.authenticated == []
+            assert stamp is before
+
+    async def test_a_client_that_cannot_take_the_new_token_keeps_the_renewed_session(
+        self, fake_refresher: Any, cached_client: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        fake_refresher(_FakeRefresher(_sdk.Tokens(_NEW.access, _NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        client = cached_client("stored")
+
+        async def failing(token: str) -> None:
+            raise _sdk.ConnectionUnavailableError("the connection is gone")
+
+        client.authenticate = failing
+        with caplog.at_level("WARNING", logger="surreal_orm_lite.connection_manager"):
+            assert await SurrealDBConnectionManager.refresh_tokens() == _NEW
+        assert _stored() == _NEW
+        assert "new access token" in caplog.text
+        assert _NEW.access not in caplog.text
+
+    @pytest.mark.parametrize("operation", ["refresh_tokens", "revoke_tokens"])
+    @pytest.mark.parametrize("stored", [None, AuthTokens("an-access-token")], ids=["no-session", "no-refresh-token"])
+    async def test_without_a_refresh_token_nothing_is_opened(
+        self, fake_refresher: Any, operation: str, stored: AuthTokens | None
+    ) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")), opening=AssertionError("not opened"))
+        SurrealDBConnectionManager._set_stored(stored)
+        with pytest.raises(SurrealDbAuthenticationError, match="No refresh token is stored"):
+            await getattr(SurrealDBConnectionManager, operation)()
+        assert refresher.calls == [] and refresher.revoked == []
+        assert _stored() == stored
+
+    @pytest.mark.parametrize("operation", ["refresh_tokens", "revoke_tokens"])
+    async def test_a_server_without_refresh_tokens_gives_the_sdk_error_as_the_cause(
+        self, fake_refresher: Any, operation: str
+    ) -> None:
+        unavailable = _sdk.UnavailableFeatureError("refresh-tokens", "2.7.0", "3.0.0")
+        fake_refresher(_FakeRefresher(unavailable, revoke_answer=unavailable))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        with pytest.raises(SurrealDbAuthenticationError) as caught:
+            await getattr(SurrealDBConnectionManager, operation)()
+        assert caught.value.__cause__ is unavailable
+        assert _stored() == _SPENT
+        assert _renewing() is None
+
+    async def test_revoke_tokens_revokes_and_forgets_the_refresh_token(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        events = _auth_events()
+        assert await SurrealDBConnectionManager.revoke_tokens() is None
+        assert [_pair(tokens) for tokens in refresher.revoked] == [_pair(_SPENT)]
+        assert refresher.calls == []
+        assert _stored() == AuthTokens(_SPENT.access, None)
+        assert events == [AuthTokens(_SPENT.access, None)]
+        assert _renewing() is None
+
+    async def test_a_refused_revocation_forgets_the_refresh_token(self, fake_refresher: Any) -> None:
+        refused = _sdk.ServerError("NotAllowed", "There was a problem with authentication")
+        fake_refresher(_FakeRefresher(AssertionError("no exchange"), revoke_answer=refused))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        with pytest.raises(SurrealDbAuthenticationError) as caught:
+            await SurrealDBConnectionManager.revoke_tokens()
+        assert caught.value.__cause__ is refused
+        assert _stored() == AuthTokens(_SPENT.access, None)
+        assert _renewing() is None
+
+    @pytest.mark.parametrize("failure", ["exchange", "opening"])
+    async def test_a_revocation_that_lost_the_connection_keeps_the_pair(self, fake_refresher: Any, failure: str) -> None:
+        if failure == "exchange":
+            gone = _sdk.ConnectionUnavailableError("the connection is gone")
+            fake_refresher(_FakeRefresher(AssertionError("no exchange"), revoke_answer=gone))
+        else:
+            fake_refresher(_FakeRefresher(AssertionError("no exchange")), opening=SurrealDbConnectionError("no"))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        with pytest.raises(SurrealDbConnectionError):
+            await SurrealDBConnectionManager.revoke_tokens()
+        assert _stored() == _SPENT
+        assert _renewing() is None
+
+    async def test_revoke_tokens_waits_for_the_renewal_in_progress(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(_sdk.Tokens(_NEW.access, _NEW.refresh), hold=True))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        renewal = asyncio.ensure_future(SurrealDBConnectionManager.refresh_tokens())
+        await asyncio.to_thread(refresher.started.wait, 5)
+        revocation = asyncio.ensure_future(SurrealDBConnectionManager.revoke_tokens())
+        await asyncio.sleep(0.05)
+        assert refresher.revoked == [], "nothing is revoked while the token is being exchanged"
+        refresher.release.set()
+        assert await renewal == _NEW
+        await revocation
+        assert [_pair(tokens) for tokens in refresher.revoked] == [_pair(_NEW)]
+        assert _stored() == AuthTokens(_NEW.access, None)
+
+    async def test_a_renewal_waits_for_the_revocation_in_progress(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange"), hold=True))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        revocation = asyncio.ensure_future(SurrealDBConnectionManager.revoke_tokens())
+        await asyncio.to_thread(refresher.started.wait, 5)
+        renewal = asyncio.ensure_future(SurrealDBConnectionManager._renew_stored(_SPENT))
+        await asyncio.sleep(0.05)
+        refresher.release.set()
+        await revocation
+        with pytest.raises(SurrealDbAuthenticationError):
+            await renewal
+        assert refresher.calls == [], "a revoked token is never exchanged"
+        assert _stored() == AuthTokens(_SPENT.access, None)
+        assert _renewing() is None
+
+    async def test_a_cancelled_revocation_releases_the_waiters_and_keeps_the_pair(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange"), hold=True))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        revocation = asyncio.ensure_future(SurrealDBConnectionManager.revoke_tokens())
+        await asyncio.to_thread(refresher.started.wait, 5)
+        waiter = asyncio.ensure_future(SurrealDBConnectionManager._renew_stored(_SPENT))
+        await asyncio.sleep(0.05)
+        revocation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await revocation
+        with pytest.raises(SurrealDbConnectionError):
+            await waiter
+        assert _stored() == _SPENT
+        assert _renewing() is None
+
+    async def test_on_the_embedded_engine_both_raise_before_anything_is_sent(self) -> None:
+        if not _embedded_engine_available():
+            pytest.skip("the embedded engine is not available")
+        async with embedded_database():
+            SurrealDBConnectionManager._set_stored(AuthTokens("an-access-token", "a-refresh-token"))
+            try:
+                for operation in (SurrealDBConnectionManager.refresh_tokens, SurrealDBConnectionManager.revoke_tokens):
+                    with pytest.raises(SurrealDbAuthenticationError, match="embedded"):
+                        await operation()
+                assert _stored() == AuthTokens("an-access-token", "a-refresh-token")
+            finally:
+                SurrealDBConnectionManager.clear_session()
 
 
 # ==================== Connection errors: retryable, may_have_run, tokens ====================
@@ -3394,3 +3613,173 @@ class TestEventsE2E:
             assert SurrealDBConnectionManager.get_status() == "disconnected"
             assert events.names() == [], "an HTTP client has no status events"
             events.close()
+
+
+# ==================== refresh_tokens() and revoke_tokens() (E2E) ====================
+
+
+def _requests_sent(proxy: CuttableProxy, method: str) -> int:
+    """How many *method* requests every connection the proxy carried sent."""
+    return sum(log.methods().count(method) for log in proxy.log)
+
+
+def _authenticated_with(monkeypatch: pytest.MonkeyPatch, client: Any) -> list[str]:
+    """The tokens *client* is authenticated with from now on, in order."""
+    tokens: list[str] = []
+    authenticate = client.authenticate
+
+    def recording(token: str) -> Any:
+        tokens.append(token)
+        return authenticate(token)
+
+    monkeypatch.setattr(client, "authenticate", recording)
+    return tokens
+
+
+async def _refused_refresh(spent: AuthTokens) -> None:
+    """*spent*'s refresh token is refused by the server."""
+    with pytest.raises(SurrealDbAuthenticationError):
+        await SurrealDBConnectionManager.signin(access=_EXCHANGE_ACCESS, refresh=spent.refresh, store=False)
+
+
+@pytest.mark.usefixtures("no_session")
+class TestTokenOperationsE2E:
+    """AC-13, AC-22: ``refresh_tokens()`` rotates the stored pair once, whatever the number of callers and event loops;
+    ``revoke_tokens()`` revokes it and keeps the session; neither sends anything when it cannot act."""
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_refresh_tokens_rotates_the_pair_and_keeps_the_identity(
+        self, monkeypatch: pytest.MonkeyPatch, scheme: str
+    ) -> None:
+        async with _exchange_server(scheme) as (proxy, client, refreshable):
+            if not refreshable:
+                pytest.skip("refresh tokens need SurrealDB 3.x")
+            first = await _signup_stored()
+            who = await _client.query(client, _WHO)
+            events = _auth_events()
+            tokens = _authenticated_with(monkeypatch, client)
+
+            renewed = await SurrealDBConnectionManager.refresh_tokens()
+
+            assert renewed.refresh is not None and renewed.refresh != first.refresh
+            assert renewed.access != first.access
+            assert _stored() == renewed
+            assert events == [renewed]
+            assert tokens == [renewed.access]
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert await _client.query(client, _WHO) == who
+            assert _sdk_refresh_token(client) is None
+            if scheme == "ws":
+                assert _requests_sent(proxy, "refresh") == 1
+                assert "refresh" not in proxy.log[0].methods(), "the shared client never spends the token"
+            await _refused_refresh(first)
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_revoke_tokens_forgets_the_refresh_token_and_keeps_the_session(self, scheme: str) -> None:
+        async with _exchange_server(scheme) as (proxy, client, refreshable):
+            if not refreshable:
+                pytest.skip("refresh tokens need SurrealDB 3.x")
+            first = await _signup_stored()
+            who = await _client.query(client, _WHO)
+            events = _auth_events()
+
+            assert await SurrealDBConnectionManager.revoke_tokens() is None
+
+            assert SurrealDBConnectionManager.get_refresh_token() is None
+            assert SurrealDBConnectionManager.get_session_token() == first.access
+            assert events == [AuthTokens(first.access, None)]
+            assert await _client.query(client, _WHO) == who
+            if scheme == "ws":
+                assert _requests_sent(proxy, "revoke") == 1
+                assert "revoke" not in proxy.log[0].methods()
+            await _refused_refresh(first)
+            with pytest.raises(SurrealDbAuthenticationError, match="No refresh token is stored"):
+                await SurrealDBConnectionManager.refresh_tokens()
+
+    async def test_concurrent_refreshes_on_two_loops_spend_the_token_once(self) -> None:
+        async with _exchange_server("ws") as (proxy, _shared, refreshable):
+            if not refreshable:
+                pytest.skip("refresh tokens need SurrealDB 3.x")
+            await _signup_stored()
+            events = _auth_events()
+            first = asyncio.ensure_future(SurrealDBConnectionManager.refresh_tokens())
+            second = asyncio.ensure_future(SurrealDBConnectionManager.refresh_tokens())
+            await asyncio.sleep(0)  # both start: the first owns the renewal, the second waits for it
+            pending = _renewing()
+            assert pending is not None
+            other_loop: list[Any] = []
+
+            def on_another_loop() -> None:
+                try:
+                    other_loop.append(asyncio.run(SurrealDBConnectionManager.refresh_tokens()))
+                except BaseException as exc:  # reported by the assertion below
+                    other_loop.append(exc)
+
+            thread = threading.Thread(target=on_another_loop)
+            thread.start()
+            # This loop is held (a blocking wait) until the other loop's call waits on the same renewal too.
+            deadline = asyncio.get_running_loop().time() + 5
+            while len(getattr(pending, "_done_callbacks", ())) < 2 and thread.is_alive():
+                assert asyncio.get_running_loop().time() < deadline, "the other loop never waited"
+                threading.Event().wait(0.005)
+            results = [await first, await second]
+            await asyncio.to_thread(thread.join, 10)
+
+            assert results + other_loop == [results[0]] * 3
+            assert _requests_sent(proxy, "refresh") == 1
+            assert _stored() == results[0]
+            assert events == [results[0]]
+
+    async def test_after_reconnect_refresh_tokens_works_from_the_new_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with _exchange_server("ws") as (proxy, client, refreshable):
+            if not refreshable:
+                pytest.skip("refresh tokens need SurrealDB 3.x")
+            await _signup_stored()
+            who = await _client.query(client, _WHO)
+            await SurrealDBConnectionManager.reconnect()
+            new = await SurrealDBConnectionManager.get_client()
+            assert new is not client
+            tokens = _authenticated_with(monkeypatch, new)
+
+            renewed = await SurrealDBConnectionManager.refresh_tokens()
+
+            assert _stored() == renewed
+            assert tokens == [renewed.access]
+            assert await _client.query(new, _WHO) == who
+            assert _requests_sent(proxy, "refresh") == 1
+
+    @pytest.mark.parametrize("operation", ["refresh_tokens", "revoke_tokens"])
+    @pytest.mark.parametrize("session", ["none", "system-user"])
+    async def test_without_a_refresh_token_nothing_is_sent(self, operation: str, session: str) -> None:
+        """Every line."""
+        async with _exchange_server("ws") as (proxy, _shared, _refreshable):
+            if session == "system-user":
+                await SurrealDBConnectionManager.signin(
+                    username=_EXCHANGE_USER, password=_EXCHANGE_PASSWORD, namespace="ns", database="db"
+                )
+                assert SurrealDBConnectionManager.get_session_token() is not None
+            stored = _stored()
+            connections = proxy.connections
+            with pytest.raises(SurrealDbAuthenticationError, match="No refresh token is stored"):
+                await getattr(SurrealDBConnectionManager, operation)()
+            assert proxy.connections == connections, "nothing is opened"
+            assert _requests_sent(proxy, "refresh") == _requests_sent(proxy, "revoke") == 0
+            assert _stored() == stored
+
+    @pytest.mark.parametrize("operation", ["refresh_tokens", "revoke_tokens"])
+    async def test_a_server_without_refresh_tokens_refuses_before_sending(self, operation: str) -> None:
+        async with _exchange_server("ws") as (proxy, _shared, refreshable):
+            if refreshable:
+                pytest.skip("this server issues refresh tokens (SurrealDB 3.x)")
+            tokens = await SurrealDBConnectionManager.signup(
+                access=_EXCHANGE_ACCESS,
+                variables={"email": f"{uuid4().hex}@example.test", "pass": _EXCHANGE_PASSWORD},
+                store=False,
+            )
+            await SurrealDBConnectionManager.authenticate(tokens.access, refresh="not-a-refresh-token")
+            stored = _stored()
+            with pytest.raises(SurrealDbAuthenticationError) as caught:
+                await getattr(SurrealDBConnectionManager, operation)()
+            assert isinstance(caught.value.__cause__, _sdk.UnavailableFeatureError)
+            assert _requests_sent(proxy, "refresh") == _requests_sent(proxy, "revoke") == 0
+            assert _stored() == stored

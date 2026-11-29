@@ -151,6 +151,8 @@ _ANY: Final = _Any.ANY
 
 #: The text of the error waiters of a renewal of the stored session get when the renewal was interrupted.
 _RENEWAL_INTERRUPTED = "The renewal of the stored session was interrupted; the stored session is kept."
+#: What a renewal waiting on a revocation of the stored refresh token raises once it is revoked.
+_REVOKED_TEXT = "The stored refresh token was revoked; there is none left to renew the session with."
 
 
 async def _read_function_signature(client: Any, function: str) -> tuple[str, ...]:
@@ -1295,8 +1297,9 @@ class SurrealDBConnectionManager:
           error): a reconnect attempt or a renewal failed;
         - ``"auth"`` (:class:`~surreal_orm_lite.auth.AuthTokens`, or ``None`` once forgotten), over WebSocket and
           HTTP: the **stored session** changed — ``signin()``/``signup()``/``authenticate()`` with ``store=True``, a
-          renewal by the ORM, :meth:`invalidate`, :meth:`clear_session`, a refused session forgotten. Announced by the
-          ORM once per change; never for the configured user's sign-ins.
+          renewal by the ORM or by :meth:`refresh_tokens`, :meth:`revoke_tokens` (``refresh`` ``None``),
+          :meth:`invalidate`, :meth:`clear_session`, a refused session forgotten. Announced by the ORM once per change;
+          never for the configured user's sign-ins.
 
         Nothing is announced from a client the ORM retired, or that refuses its requests after a drop (the error of
         the give-up itself, which the SDK sends after ``"disconnected"``, included), nor on an embedded URL (no
@@ -3040,16 +3043,155 @@ class SurrealDBConnectionManager:
             renewal.set_result(renewed)
             return renewed
         except BaseException as exc:
+            cls._fail_flight(renewal, exc)
+            raise
+
+    @classmethod
+    @_routed("current")
+    def _fail_flight(cls, flight: "concurrent.futures.Future[AuthTokens]", exc: BaseException) -> None:
+        """End *flight* — the renewal, or the revocation, in progress — on *exc*: it stops being in progress and its
+        waiters get *exc*; a cancellation (or an interruption) reaches them as a retryable connection error, since
+        the token may or may not be spent and the session is kept."""
+        with cls.__session_lock:
+            if cls.__renewing is flight:
+                cls.__renewing = None
+        if isinstance(exc, Exception):
+            flight.set_exception(exc)
+        else:
+            interrupted = SurrealDbConnectionError(_RENEWAL_INTERRUPTED)
+            interrupted.retryable = True
+            flight.set_exception(interrupted)
+
+    # ------------------------------------------------------------------
+    # Token operations (v0.51.0)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    @_routed("current")
+    def _refreshable(cls, operation: str, purpose: str) -> AuthTokens:
+        """The stored session, when *operation* can act on its refresh token; checked before any request.
+
+        :raises SurrealDbAuthenticationError: on the embedded engine, or when no refresh token is stored.
+        """
+        cls.require_connection()
+        if cls.is_embedded():
+            raise SurrealDbAuthenticationError(
+                f"{operation} is not available on the embedded engine: it keeps no refresh token to {purpose}."
+            )
+        stored = cls._stored()
+        if stored is None or stored.refresh is None:
+            raise SurrealDbAuthenticationError(f"No refresh token is stored to {purpose}.")
+        return stored
+
+    @classmethod
+    @_routed("current")
+    async def refresh_tokens(cls) -> AuthTokens:
+        """Renew the stored session now with its stored refresh token, and return the new pair — SurrealDB 3.x.
+
+        ::
+
+            tokens = await SurrealDBConnectionManager.refresh_tokens()   # the stored pair, rotated
+
+        The pair is exchanged on a short-lived connection of its own, stored, returned and announced to the ``"auth"``
+        listeners (:meth:`on`). This event loop's client, when it carries the stored session, is authenticated with
+        the new access token (same identity: ``$auth`` is unchanged); if it cannot be, it keeps the previous access
+        token until that one expires, and the renewed session stays stored. Other event loops' clients take the new
+        access token at their next reconnect.
+
+        The stored refresh token has one owner: concurrent calls, on any event loops, spend it **once** and all return
+        the same pair. Refresh tokens rotate: the one spent is refused from then on.
+
+        :return: the stored pair after the renewal.
+        :raises SurrealDbAuthenticationError: before any request, when no refresh token is stored (none was issued:
+            a system user, an access method without ``WITH REFRESH``, :meth:`revoke_tokens`), on SurrealDB 2.x (no
+            refresh tokens: the SDK's error is the ``__cause__``) and on an embedded URL. When the server refuses the
+            token: the refresh token is then forgotten (:meth:`get_refresh_token` returns ``None``, the access token
+            stays), unless another task or event loop rotated the pair meanwhile.
+        :raises SurrealDbConnectionError: the exchange could not reach the server or lost its answer; the stored
+            session is kept (the next use finds out whether the token was spent).
+        """
+        renewed = await cls._renew_stored(cls._refreshable("refresh_tokens()", "renew the session with"))
+        await cls._carry_stored_session()
+        return renewed
+
+    @classmethod
+    @_routed("current")
+    async def _carry_stored_session(cls) -> None:
+        """Authenticate this event loop's client with the stored access token, when the client carries the stored
+        session: what :meth:`refresh_tokens` does after a renewal. A client that cannot take it keeps its token."""
+        client = cls._cached_client()
+        stamp = None if client is None else cls._identity_of(client)
+        stored = cls._stored()
+        if stamp is None or stamp.kind != "stored" or stored is None:
+            return
+        # See authenticate(): the SDK's HTTP client stamps the token before sending; a refusal puts it back.
+        previous = getattr(client, "token", None)
+        try:
+            await client.authenticate(stored.access)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                client.token = previous
+            logger.warning(
+                "This event loop's SurrealDB connection could not take the new access token (%s); it keeps the "
+                "previous one until it expires.",
+                type(exc).__name__,
+            )
+            return
+        cls._stamp_identity(client, replayable=True, kind="stored", access=stored.access)
+
+    @classmethod
+    @_routed("current")
+    async def revoke_tokens(cls) -> None:
+        """Revoke the stored refresh token on the server and forget it; the session stays signed in — SurrealDB 3.x.
+
+        ::
+
+            await SurrealDBConnectionManager.revoke_tokens()   # no renewal from now on
+
+        Waits for a renewal in progress first (on any event loop), then revokes the stored refresh token on a
+        short-lived connection of its own, so the server never exchanges it again, and forgets it: the ``"auth"``
+        listeners (:meth:`on`) get the pair with ``refresh=None``. The access token stays stored and the connection
+        keeps working with it until it expires. A renewal asked for meanwhile waits for the revocation, then fails.
+
+        :raises SurrealDbAuthenticationError: as :meth:`refresh_tokens` — before any request without a stored refresh
+            token, on SurrealDB 2.x (the SDK's error as ``__cause__``) and on an embedded URL; when the server refuses
+            the revocation, the refresh token is forgotten all the same.
+        :raises SurrealDbConnectionError: the revocation could not reach the server or lost its answer; the stored
+            session is kept.
+        """
+        while True:
+            stored = cls._refreshable("revoke_tokens()", "revoke")
             with cls.__session_lock:
-                if cls.__renewing is renewal:
-                    cls.__renewing = None
-            if isinstance(exc, Exception):
-                renewal.set_exception(exc)
-            else:
-                # Cancelled (or interrupted): the token may or may not be spent; the session is kept.
-                interrupted = SurrealDbConnectionError(_RENEWAL_INTERRUPTED)
-                interrupted.retryable = True
-                renewal.set_exception(interrupted)
+                pending: concurrent.futures.Future[AuthTokens] | None = cls.__renewing
+                if pending is None and cls._stored() == stored:
+                    revocation: concurrent.futures.Future[AuthTokens] = concurrent.futures.Future()
+                    revocation.set_running_or_notify_cancel()
+                    cls.__renewing = revocation
+                    break
+            if pending is not None:
+                with contextlib.suppress(Exception):  # the renewal's outcome is its caller's to report
+                    await asyncio.wrap_future(pending)
+        refresh = cast(str, stored.refresh)
+        try:
+            try:
+                async with cls.ephemeral_client() as client:
+                    await _client.revoke(client, stored.access, refresh)
+            except SurrealDbConnectionError:
+                raise
+            except UnsupportedFeatureError as exc:
+                raise SurrealDbAuthenticationError(
+                    f"The server cannot revoke the stored refresh token (refresh tokens need SurrealDB 3.x): {exc}"
+                ) from exc
+            except ServerError as exc:
+                # Refused: the token cannot be exchanged either way, so it is forgotten as a refused renewal's is.
+                cls._set_stored(AuthTokens(stored.access, None), expected=stored, ending=revocation)
+                raise wrap_auth_error(exc, "the revocation of the stored refresh token") from exc
+            except Exception as exc:
+                raise wrap_auth_error(exc, "the revocation of the stored refresh token") from exc
+            cls._set_stored(AuthTokens(stored.access, None), expected=stored, ending=revocation)
+            revocation.set_exception(SurrealDbAuthenticationError(_REVOKED_TEXT))
+        except BaseException as exc:
+            cls._fail_flight(revocation, exc)
             raise
 
     @classmethod

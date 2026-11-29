@@ -16,7 +16,9 @@ client expression*:
 
 On such a receiver the ORM may only call the allow-listed session and transaction methods (``ALLOWED``); a data method
 (``DATA_METHODS``) belongs in ``_client``, and ``NEVER`` lists methods that act on SDK-registered state the ORM does not
-track. Calls on other receivers are not inspected, so the ORM's own ``Model.merge()``, ``Model.patch()``,
+track. The token methods (``TOKEN_METHODS``: ``refresh``, ``revoke``, v0.51.0) are called by the ORM through
+``_client.refresh()`` and ``_client.revoke()`` only, and those only from ``connection_manager.py``, the one owner of the
+stored refresh token. Calls on other receivers are not inspected, so the ORM's own ``Model.merge()``, ``Model.patch()``,
 ``QuerySet.patch()``, ``obj.merge(tx=…)`` or ``variables.update(…)`` never trip it. A ``_client`` CRUD function is never
 given a string literal as its target: SDK 3.0 reads every ``str`` target as a table name, so a record is a ``RecordID``
 and a table a ``Table``.
@@ -61,8 +63,12 @@ DATA_METHODS = frozenset(
         "subscribe_live",
     }
 )
-#: SDK methods the ORM never calls: they act on SDK-registered state (sessions, lives, tokens) the ORM does not track.
-NEVER = frozenset({"reset", "attach", "detach", "new_session", "refresh", "revoke"})
+#: SDK methods the ORM never calls: they act on SDK-registered state (sessions, lives) the ORM does not track.
+NEVER = frozenset({"reset", "attach", "detach", "new_session"})
+#: SDK token methods (v0.51.0): called through ``_client`` only, and the ``_client`` functions only from
+#: ``connection_manager.py`` (``TOKEN_CALLERS``), which spends and revokes the stored refresh token.
+TOKEN_METHODS = frozenset({"refresh", "revoke"})
+TOKEN_CALLERS = frozenset({"connection_manager.py"})
 #: SDK methods callable outside ``_client`` (session, authentication and transaction control).
 ALLOWED = frozenset(
     {
@@ -205,10 +211,19 @@ class _FrontierChecker(ast.NodeVisitor):
             if self._is_client(func.value, self._scopes[-1]):
                 if method in DATA_METHODS:
                     self._report(node, "SDK data call outside surreal_orm_lite._client")
+                elif method in TOKEN_METHODS:
+                    self._report(node, "SDK token call outside surreal_orm_lite._client")
                 elif method in NEVER:
                     self._report(node, "the ORM never calls this SDK method")
                 elif method not in ALLOWED:
                     self._report(node, "SDK method not allow-listed outside surreal_orm_lite._client")
+            elif (
+                isinstance(func.value, ast.Name)
+                and func.value.id == "_client"
+                and method in TOKEN_METHODS
+                and Path(self.filename).name not in TOKEN_CALLERS
+            ):
+                self._report(node, "only the connection manager spends or revokes a refresh token")
             elif (
                 isinstance(func.value, ast.Name)
                 and func.value.id == "_client"
@@ -431,6 +446,35 @@ class TestAstCheck:
         assert not DATA_METHODS & ALLOWED
         assert not NEVER & ALLOWED
         assert not NEVER & DATA_METHODS
+        assert not TOKEN_METHODS & (ALLOWED | NEVER | DATA_METHODS)
+
+    def test_the_connection_manager_spends_and_revokes_through_the_frontier(self) -> None:
+        source = textwrap.dedent(
+            """
+            async def renew(cls, client, access, refresh):
+                await _client.refresh(client, access, refresh)
+                await _client.revoke(client, access, refresh)
+            """
+        )
+        assert frontier_violations(source, "src/surreal_orm_lite/connection_manager.py") == []
+        assert frontier_violations(source, "src/surreal_orm_lite/model_auth.py") == [
+            "src/surreal_orm_lite/model_auth.py:3: _client.refresh(): "
+            "only the connection manager spends or revokes a refresh token",
+            "src/surreal_orm_lite/model_auth.py:4: _client.revoke(): "
+            "only the connection manager spends or revokes a refresh token",
+        ]
+
+    @pytest.mark.parametrize("method", sorted(TOKEN_METHODS))
+    def test_a_token_method_on_a_client_belongs_in_the_frontier(self, method: str) -> None:
+        source = f"async def renew(cls, client, tokens):\n    await client.{method}(tokens)\n"
+        for filename in ("src/surreal_orm_lite/connection_manager.py", "src/surreal_orm_lite/model_auth.py"):
+            assert frontier_violations(source, filename) == [
+                f"{filename}:2: client.{method}(): SDK token call outside surreal_orm_lite._client"
+            ]
+
+    def test_the_frontier_has_both_token_functions(self) -> None:
+        assert callable(_client.refresh) and callable(_client.revoke)
+        assert {"refresh", "revoke"} <= set(_client.__all__)
 
 
 class TestOrmMethodsKeepTheirNames:
@@ -542,7 +586,7 @@ def test_the_orm_calls_the_sdk_only_through_the_frontier() -> None:
 def _unwrapped_sdk_calls(source: str, filename: str) -> list[str]:
     """The SDK data calls of the frontier module *source* not made inside an operation given to ``_sdk_call()``.
 
-    An SDK call is a call of a data method (``DATA_METHODS``, or ``NEVER``'s ``refresh``) on a parameter of the function
+    An SDK call is a call of a data method (``DATA_METHODS``, or a token method, ``TOKEN_METHODS``) on a parameter of the function
     or lambda that makes it; it is wrapped when that scope is the lambda passed as ``_sdk_call``'s second argument.
     """
     tree = ast.parse(source, filename)
@@ -563,7 +607,7 @@ def _unwrapped_sdk_calls(source: str, filename: str) -> list[str]:
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
-                and node.func.attr in DATA_METHODS | {"refresh"}
+                and node.func.attr in DATA_METHODS | TOKEN_METHODS
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id in parameters
                 and id(scope) not in operations
