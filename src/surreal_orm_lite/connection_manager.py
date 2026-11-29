@@ -843,7 +843,11 @@ class SurrealDBConnectionManager:
         :param reconnect: How a WebSocket connection reconnects after its socket drops (v0.51.0): ``True`` for the
             SDK's default policy (``ReconnectPolicy()``), a :class:`ReconnectPolicy` for that policy, ``False`` for the
             v0.50.x behaviour (the ORM replaces a dropped client at the next call). Ignored for HTTP and embedded URLs.
-        :param renew_access: Whether the configured identity's access is renewed before it expires (v0.51.0).
+        :param renew_access: Whether access is renewed (v0.51.0). ``True``: the SDK renews the configured identity
+            before its token expires; the ORM renews the stored session with its refresh token when the server refuses
+            its access token (SurrealDB 3.x); a request the server refused over HTTP with 401 is made once more, on a
+            new client signed in afresh, or once the stored session is renewed (a 401 means nothing ran). ``False``:
+            none of that, as in v0.50.x — the ORM spends the stored refresh token only in :meth:`refresh_tokens`.
             Ignored on embedded URLs.
         :raises TypeError: *reconnect* is not ``True``, ``False`` or a :class:`ReconnectPolicy`, or *renew_access* is
             not a ``bool``; nothing is changed.
@@ -1042,7 +1046,7 @@ class SurrealDBConnectionManager:
                 # Before connect(): from its first event on, the guard follows the client's connection (v0.51.0).
                 # HTTP clients only keep their state.
                 guarded = _client.guard(client, sdk_reconnect=policy is not None, epoch=epoch, dropped=_DROPPED_TEXT, owner=cls)
-                _client.track(client, epoch=epoch)
+                _client.track(client, epoch=epoch, owner=cls, renew_access=renew_access)
             if embedded:
                 await client.connect()
             # WebSocket connections require explicit connect(); a shared one signs in as the configured user there.
@@ -1396,22 +1400,31 @@ class SurrealDBConnectionManager:
             if stored is None or (start is not None and start.fingerprint != cls._replay_identity()):
                 await cls._discard_dead_client(loop, client)
                 return _dropped_error()
+            access = stored.access
             try:
-                await client.authenticate(stored.access)
+                await client.authenticate(access)
             except Exception as exc:
                 if is_connection_failure(exc, client) or isinstance(exc, SurrealDbConnectionError):
                     return _client.Undecided.NO_DECISION
                 if state.stamp != start:
                     return _client.Undecided.START_OVER
-                cls._set_stored(None, expected=stored)
-                await cls._discard_dead_client(loop, client)
-                refused = SurrealDbAuthenticationError(_STORED_REFUSED_TEXT)
-                refused.__cause__ = exc
-                return refused
+                outcome = await cls._renew_on_client(client, stored, exc)
+                if isinstance(outcome, _client.Undecided):
+                    return outcome
+                if isinstance(outcome, tuple):
+                    if state.stamp != start:
+                        return _client.Undecided.START_OVER
+                    # Forgotten while it still is the session the server refused: a pair rotated since stays.
+                    cls._forget_refused(outcome[0])
+                    await cls._discard_dead_client(loop, client)
+                    refused = SurrealDbAuthenticationError(_STORED_REFUSED_TEXT)
+                    refused.__cause__ = outcome[1]
+                    return refused
+                access = outcome
             if state.stamp != start:
                 return _client.Undecided.START_OVER
             # In the step the identity call returned: the guard never sees it next to an older stamp.
-            cls._stamp_identity(client, replayable=True, kind="stored", access=stored.access)
+            cls._stamp_identity(client, replayable=True, kind="stored", access=access)
             return None
         if state.kind == "unstored":
             cls.__lost_identity.add(loop)
@@ -1422,10 +1435,148 @@ class SurrealDBConnectionManager:
 
     @classmethod
     @_routed("current")
+    async def _renew_on_client(
+        cls, client: Any, stored: AuthTokens, refusal: BaseException
+    ) -> str | tuple[str, BaseException] | _client.Undecided:
+        """After the reconnected *client* refused the *stored* session (*refusal*): renew it with the stored refresh
+        token (``renew_access``, SurrealDB 3.x) and put the new access token on *client*.
+
+        :return: the access token *client* now carries; or the access token the server refused last and why, when
+            nothing more can be done (no refresh token, renewal refused or revoked, new token refused); or
+            :attr:`~._client.Undecided.NO_DECISION` when a connection failed (the stored session is kept).
+        """
+        if not (cls.__renew_access and stored.refresh is not None and _renews_sessions(client)):
+            return stored.access, refusal
+        try:
+            renewed = await cls._renew_stored(stored)
+        except SurrealDbConnectionError:
+            return _client.Undecided.NO_DECISION
+        except Exception as exc:
+            return stored.access, exc
+        try:
+            await client.authenticate(renewed.access)
+        except Exception as exc:
+            if is_connection_failure(exc, client) or isinstance(exc, SurrealDbConnectionError):
+                return _client.Undecided.NO_DECISION
+            return renewed.access, exc
+        return renewed.access
+
+    @classmethod
+    @_routed("current")
     def _guard_confirmed(cls, client: Any) -> None:
         """The server confirmed the reconnected *client*'s identity: a new query-cache scope, so nothing cached before
         the outage is served after it (the stamp stays)."""
         _cache.bind_scope(client)
+
+    @classmethod
+    @_routed("current")
+    async def _http_refused(cls, client: Any, state: _client.ClientState, refused: SurrealDbConnectionError) -> Any:
+        """The server refused a request of the shared HTTP *client* with 401 (``renew_access``): the client to make it
+        on once more, or ``None`` to raise *refused* — decided by what the manager put on *client*.
+
+        - the configured identity: a new client of this event loop, signed in afresh, published in place of *client*
+          (:meth:`_replace_refused`);
+        - the stored session: renewed with the stored refresh token, or taken as another task renewed it, then put on
+          *client* (:meth:`_renew_refused`);
+        - a ``store=False`` identity: never made again.
+        """
+        if state.kind == "configured":
+            return await cls._replace_refused(client, state)
+        if state.kind == "stored":
+            return await cls._renew_refused(client, state, refused)
+        return None
+
+    @classmethod
+    @_routed("current")
+    async def _replace_refused(cls, client: Any, state: _client.ClientState) -> Any:
+        """A new client in place of the configured *client* the server refused: built once, however many of
+        *client*'s requests were refused (*state*'s ``replacement``), then *client* is closed once idle.
+
+        :return: the new client, or ``None`` when the connection no longer serves *client* or the new client does not
+            run as the configured identity (a session was stored meanwhile): the request is then not made again.
+        :raises SurrealDbConnectionError: the new client could not be opened; *client* stays cached.
+        """
+        pending = state.replacement
+        if pending is not None:
+            try:
+                return await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                if pending.cancelled():
+                    return None
+                raise
+            except Exception as exc:
+                raise _client._copy_error(exc) from exc.__cause__
+        pending = state.replacement = asyncio.get_running_loop().create_future()
+        try:
+            replacement = await cls._open_replacement(client)
+        except BaseException as exc:
+            state.replacement = None
+            if isinstance(exc, Exception):
+                pending.set_exception(exc)
+            else:
+                interrupted = SurrealDbConnectionError(_REPLACEMENT_INTERRUPTED)
+                interrupted.retryable = True
+                pending.set_exception(interrupted)
+            pending.exception()  # retrieved here: the waiters, if any, get their own copy
+            raise
+        pending.set_result(replacement)
+        return replacement
+
+    @classmethod
+    @_routed("current")
+    async def _open_replacement(cls, client: Any) -> Any:
+        """:meth:`_replace_refused`'s new client, opened and published under this event loop's open lock."""
+        loop = asyncio.get_running_loop()
+        lock = cls.__open_locks.get(loop)
+        if lock is None:
+            lock = cls.__open_locks[loop] = asyncio.Lock()
+        async with lock:
+            if cls.__clients.get(loop) is not client:
+                return None  # replaced or closed meanwhile: nothing to replay on that the request was made for
+            replacement = await cls._connect_for_loop(loop, replacing=client)
+        _cache.retire_client(client)
+        _spawn_retire_when_idle(client, _REPLACED_TEXT)
+        stamp = cls._identity_of(replacement)
+        return replacement if stamp is not None and stamp.kind == "configured" else None
+
+    @classmethod
+    @_routed("current")
+    async def _renew_refused(cls, client: Any, state: _client.ClientState, refused: SurrealDbConnectionError) -> Any:
+        """Put the stored session back on *client* after the server refused its access token (HTTP 401).
+
+        When the stored access token still is the one *client* sent, it is renewed with the stored refresh token
+        (:meth:`_renew_stored`, 3.x); otherwise another task renewed it already. Without a stored refresh token, or
+        once the stored session is another identity, the request is not made again and the session is kept.
+
+        :return: *client*, carrying the stored access token, or ``None``.
+        :raises SurrealDbConnectionError: *refused*, raised from the renewal's ``SurrealDbAuthenticationError`` (no
+            refresh token left, refused, revoked) or from the server refusing the renewed token; or the renewal's own
+            connection error, ``may_have_run=False`` (a 401 means nothing ran).
+        """
+        stored = cls._stored()
+        if stored is None or stored.refresh is None or not _renews_sessions(client):
+            return None
+        if state.expected != key_hash(identity_key(stored.access)):
+            return None  # another identity is stored now: the request was made for the previous one
+        access = stored.access
+        if access == getattr(client, "token", None):
+            try:
+                access = (await cls._renew_stored(stored)).access
+            except SurrealDbAuthenticationError as exc:
+                raise refused from exc
+            except SurrealDbConnectionError as exc:
+                exc.may_have_run = False
+                raise
+        # See authenticate(): the SDK's HTTP client stamps the token before sending; a refusal puts it back.
+        previous = getattr(client, "token", None)
+        try:
+            await client.authenticate(access)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                client.token = previous
+            raise refused from exc
+        cls._stamp_identity(client, replayable=True, kind="stored", access=access)
+        return client
 
     @staticmethod
     def _fingerprint(url: str | None, namespace: str | None, database: str | None, user: str | None, token: str | None) -> str:
@@ -2973,6 +3124,16 @@ class SurrealDBConnectionManager:
 
     @classmethod
     @_routed("current")
+    def _forget_refused(cls, access: str) -> None:
+        """Forget the stored session while its access token still is *access*, the one the server refused, whatever
+        its refresh token is now (a revocation may have dropped it); a session stored or rotated since stays."""
+        while True:
+            current = cls._stored()
+            if current is None or current.access != access or cls._set_stored(None, expected=current):
+                return
+
+    @classmethod
+    @_routed("current")
     def _emit_auth(cls, tokens: AuthTokens | None) -> None:
         """Announce a change of the stored session to the connection's ``"auth"`` listeners (:meth:`on`)."""
         cls._emit("auth", tokens)
@@ -4300,6 +4461,13 @@ _DROPPED_TEXT = (
 )
 #: What the requests that waited for a reconnect raise when the server refused the stored session (v0.51.0).
 _STORED_REFUSED_TEXT = "The stored session was refused when the connection came back; it was forgotten. Sign in again."
+#: Why a shared HTTP client the server refused (401) refuses its requests once the manager replaced it (v0.51.0).
+_REPLACED_TEXT = (
+    "This SurrealDB connection was replaced after the server refused its credentials. "
+    "Get a new client with SurrealDBConnectionManager.get_client()."
+)
+#: What the requests waiting for a replacement client get when the task opening it was cancelled (v0.51.0).
+_REPLACEMENT_INTERRUPTED = "The replacement of a refused SurrealDB connection was interrupted; retry the request."
 
 
 def _dropped_error() -> SurrealDbConnectionError:
@@ -4411,6 +4579,18 @@ def _new_sdk_client(
     options: dict[str, Any] = {} if auth is None else {"auth": auth}
     sdk_reconnect: Any = False if reconnect is None else reconnect.to_sdk()
     return AsyncSurreal(url, reconnect=sdk_reconnect, streaming=False, renew_access=renew_access, timeout=timeout, **options)
+
+
+def _renews_sessions(client: Any) -> bool:
+    """Whether the server of *client* renews a session with a refresh token (SurrealDB 3.x); assumed when the SDK
+    cannot tell yet: the renewal then fails on its own on 2.x, before anything is sent."""
+    probe = getattr(client, "is_feature_supported", None)
+    if probe is None:
+        return True
+    try:
+        return bool(probe(Features.REFRESH_TOKENS))
+    except Exception:
+        return True
 
 
 def _reconnect_policy(setting: bool | ReconnectPolicy) -> ReconnectPolicy | None:

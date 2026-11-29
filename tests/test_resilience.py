@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
 import dataclasses
 import functools
@@ -1395,13 +1396,19 @@ async def _define_exchange_access(client: Any) -> bool:
 
 @contextlib.asynccontextmanager
 async def _exchange_server(
-    scheme: str, *, reconnect: bool | ReconnectPolicy = True
+    scheme: str, *, reconnect: bool | ReconnectPolicy = True, renew_access: bool = True
 ) -> AsyncIterator[tuple[CuttableProxy, Any, bool]]:
     """The default connection, as root, through a proxy: the proxy, this loop's shared client and whether the server
     issues refresh tokens. The access method, its table and a database viewer are removed afterwards."""
     async with CuttableProxy() as proxy:
         SurrealDBConnectionManager.set_connection(
-            url=proxy.url(scheme), user="root", password="root", namespace="ns", database="db", reconnect=reconnect
+            url=proxy.url(scheme),
+            user="root",
+            password="root",
+            namespace="ns",
+            database="db",
+            reconnect=reconnect,
+            renew_access=renew_access,
         )
         client = await SurrealDBConnectionManager.get_client()
         try:
@@ -3783,3 +3790,788 @@ class TestTokenOperationsE2E:
             assert isinstance(caught.value.__cause__, _sdk.UnavailableFeatureError)
             assert _requests_sent(proxy, "refresh") == _requests_sent(proxy, "revoke") == 0
             assert _stored() == stored
+
+
+# ==================== HTTP 401: one replay (unit) ====================
+
+
+def _http_401() -> BaseException:
+    return _sdk.HttpStatusError(401, "There was a problem with authentication", "http://127.0.0.1:9/rpc")
+
+
+class _Refusing:
+    """A shared HTTP client as the frontier sees it: answers 401 to the first ``refusals`` requests, then ``"ran"``;
+    records the token each request was made with and what it was authenticated with."""
+
+    _orm_state: Any
+
+    def __init__(self, *, refusals: int = 0, token: str | None = None) -> None:
+        self.refusals = refusals
+        self.token = token
+        self.made: list[str | None] = []
+        self.authenticated: list[str] = []
+        self.refused_tokens: set[str] = set()
+        self.closed = False
+
+    async def run(self) -> str:
+        self.made.append(self.token)
+        if self.refusals:
+            self.refusals -= 1
+            raise _http_401()
+        return "ran"
+
+    async def authenticate(self, token: str) -> None:
+        self.token = token
+        if token in self.refused_tokens:
+            raise _sdk.ServerError("NotAllowed", "There was a problem with authentication")
+        self.authenticated.append(token)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _ReplayOwner:
+    """A :class:`~surreal_orm_lite._client.GuardOwner` that answers every 401 with ``target`` (or raises it)."""
+
+    def __init__(self, target: Any) -> None:
+        self.target = target
+        self.asked: list[Any] = []
+
+    async def _http_refused(self, client: Any, state: Any, refused: SurrealDbConnectionError) -> Any:
+        self.asked.append((client, refused))
+        if isinstance(self.target, BaseException):
+            raise self.target
+        return self.target
+
+
+def _with_state(client: Any, owner: Any, *, renew_access: bool = True, kind: Any = "configured") -> Any:
+    state = _client.ClientState(epoch=0, owner=owner, renew_access=renew_access)
+    state.kind = kind
+    client._orm_state = state
+    return state
+
+
+class TestHttp401ReplayUnit:
+    """AC-9 (frontier): a request a shared HTTP client sent and the server refused with 401 is made once more, on the
+    client its owner gives; never twice, never without ``renew_access``, never for another status."""
+
+    async def test_a_refused_request_is_made_once_more_on_the_owners_client(self) -> None:
+        old, new = _Refusing(refusals=1), _Refusing()
+        owner = _ReplayOwner(new)
+        _with_state(old, owner)
+        assert await _client._sdk_call(old, lambda c: c.run()) == "ran"
+        assert len(old.made) == 1 and len(new.made) == 1
+        assert owner.asked[0][0] is old
+        refused = owner.asked[0][1]
+        assert isinstance(refused, SurrealDbConnectionError) and refused.retryable is False
+        assert _client.in_flight(old) == _client.in_flight(new) == 0
+
+    async def test_a_second_refusal_is_raised(self) -> None:
+        old, new = _Refusing(refusals=1), _Refusing(refusals=1)
+        owner = _ReplayOwner(new)
+        _with_state(old, owner)
+        _with_state(new, owner)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(old, lambda c: c.run())
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert len(owner.asked) == 1, "the replay is never replayed"
+
+    @pytest.mark.parametrize("case", ["no-owner-answer", "renew_access=False", "no-state", "owner-gone"])
+    async def test_without_a_client_to_replay_on_the_refusal_is_raised(self, case: str) -> None:
+        client = _Refusing(refusals=1)
+        owner = _ReplayOwner(None if case == "no-owner-answer" else _Refusing())
+        if case != "no-state":
+            _with_state(client, owner, renew_access=case != "renew_access=False")
+        if case == "owner-gone":
+            client._orm_state._owner = lambda: None
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert isinstance(caught.value.__cause__, _sdk.HttpStatusError)
+        assert len(client.made) == 1
+        assert len(owner.asked) == (1 if case == "no-owner-answer" else 0)
+
+    @pytest.mark.parametrize("status", [403, 500, 503])
+    async def test_another_status_is_never_replayed(self, status: int) -> None:
+        owner = _ReplayOwner(_Refusing())
+        client = _Refusing()
+        _with_state(client, owner)
+
+        async def failing(c: Any) -> None:
+            raise _sdk.HttpStatusError(status, "", "http://127.0.0.1:9/rpc")
+
+        with pytest.raises(SurrealDbConnectionError):
+            await _client._sdk_call(client, failing)
+        assert owner.asked == []
+
+    async def test_what_the_owner_raises_is_raised(self) -> None:
+        client = _Refusing(refusals=1)
+        failure = SurrealDbConnectionError("could not reopen")
+        owner = _ReplayOwner(failure)  # the state keeps a weak reference only
+        _with_state(client, owner)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert caught.value is failure
+
+
+@pytest_asyncio.fixture(loop_scope="function")
+async def http_shared(unset_default: None, no_session: None) -> AsyncIterator[Any]:
+    """The default connection on an HTTP address nothing listens on; installs a :class:`_Refusing` client as this
+    loop's shared client, with its state and stamp, and returns it."""
+    SurrealDBConnectionManager.set_connection("http://127.0.0.1:9/rpc", "owner", "pw", "ns", "db")
+    default = default_connection_class()
+    clients = vars(default)[_P + "clients"]
+
+    def install(kind: resilience.StampKind, *, refusals: int = 1, access: str | None = None, renew: bool = True) -> Any:
+        client = _Refusing(refusals=refusals, token=access)
+        _with_state(client, default, renew_access=renew, kind=None)
+        clients[asyncio.get_running_loop()] = client
+        SurrealDBConnectionManager._stamp_identity(client, replayable=kind != "unstored", kind=kind, access=access)
+        return client
+
+    yield install
+
+
+def _replacements(monkeypatch: pytest.MonkeyPatch, *, hold: asyncio.Event | None = None, kind: Any = "configured") -> list[Any]:
+    """Replace the default connection's ``_connect_for_loop`` by one that publishes a new :class:`_Refusing` client
+    (stamped *kind*, after *hold* is set); the list of the clients it built."""
+    default = default_connection_class()
+    built: list[Any] = []
+
+    async def connect_for_loop(cls: Any, loop: Any, still_wanted: Any = None, *, replacing: Any = None) -> Any:
+        if hold is not None:
+            await hold.wait()
+        client = _Refusing()
+        _with_state(client, default, kind=None)
+        built.append((client, replacing))
+        vars(default)[_P + "clients"][loop] = client
+        SurrealDBConnectionManager._stamp_identity(client, replayable=True, kind=kind, access=_A)
+        return client
+
+    monkeypatch.setattr(default, "_connect_for_loop", classmethod(connect_for_loop))
+    return built
+
+
+@pytest.mark.usefixtures("http_shared")
+class TestHttp401Unit:
+    """AC-9: the connection manager's answer to a 401, by what it put on the refused client."""
+
+    async def test_the_configured_identity_is_replayed_on_one_new_client(
+        self, http_shared: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hold = asyncio.Event()
+        built = _replacements(monkeypatch, hold=hold)
+        old = http_shared("configured", refusals=3)
+        calls = [asyncio.ensure_future(_client._sdk_call(old, lambda c: c.run())) for _ in range(3)]
+        for _ in range(10):
+            await asyncio.sleep(0)
+        hold.set()
+
+        assert await asyncio.gather(*calls) == ["ran"] * 3
+
+        assert len(built) == 1, "one replacement for every request refused on the client"
+        new, replacing = built[0]
+        assert replacing is old
+        assert len(new.made) == 3
+        assert _cached() is new
+        await asyncio.sleep(0.1)
+        assert old.closed, "the refused client is closed once idle"
+
+    async def test_a_later_refusal_on_the_replaced_client_uses_the_same_new_client(
+        self, http_shared: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        built = _replacements(monkeypatch)
+        old = http_shared("configured", refusals=2)
+        assert await _client._sdk_call(old, lambda c: c.run()) == "ran"
+        assert await _client._sdk_call(old, lambda c: c.run()) == "ran"
+        assert len(built) == 1
+
+    async def test_a_failed_replacement_is_raised_and_tried_again_by_the_next_refusal(
+        self, http_shared: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        default = default_connection_class()
+        attempts: list[int] = []
+
+        async def failing(cls: Any, loop: Any, still_wanted: Any = None, *, replacing: Any = None) -> Any:
+            attempts.append(1)
+            error = SurrealDbConnectionError("Can't connect to the database.")
+            error.retryable = False
+            raise error
+
+        monkeypatch.setattr(default, "_connect_for_loop", classmethod(failing))
+        old = http_shared("configured", refusals=2)
+        for _ in range(2):
+            with pytest.raises(SurrealDbConnectionError, match="Can't connect"):
+                await _client._sdk_call(old, lambda c: c.run())
+        assert len(attempts) == 2
+        assert _cached() is old and not old.closed
+
+    async def test_a_client_no_longer_cached_is_not_replayed(self, http_shared: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        built = _replacements(monkeypatch)
+        old = http_shared("configured")
+        vars(default_connection_class())[_P + "clients"].pop(asyncio.get_running_loop())
+        with pytest.raises(SurrealDbConnectionError):
+            await _client._sdk_call(old, lambda c: c.run())
+        assert built == []
+
+    async def test_a_replacement_that_comes_back_as_another_identity_is_not_replayed(
+        self, http_shared: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        built = _replacements(monkeypatch, kind="stored")
+        old = http_shared("configured")
+        with pytest.raises(SurrealDbConnectionError):
+            await _client._sdk_call(old, lambda c: c.run())
+        assert len(built) == 1 and built[0][0].made == []
+        assert _cached() is built[0][0], "the new client is kept: it runs as the connection's identity"
+
+    async def test_an_unstored_identity_is_never_replayed(self, http_shared: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        built = _replacements(monkeypatch)
+        client = http_shared("unstored", access=_A)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert built == [] and client.authenticated == []
+
+    async def test_without_renew_access_nothing_is_replayed(self, http_shared: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        built = _replacements(monkeypatch)
+        client = http_shared("configured", renew=False)
+        with pytest.raises(SurrealDbConnectionError):
+            await _client._sdk_call(client, lambda c: c.run())
+        assert built == []
+
+    async def test_a_stored_session_without_a_refresh_token_is_not_replayed_and_kept(
+        self, http_shared: Any, fake_refresher: Any
+    ) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        SurrealDBConnectionManager._set_stored(AuthTokens(_A, None))
+        client = http_shared("stored", access=_A)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert refresher.calls == [] and client.authenticated == []
+        assert _stored() == AuthTokens(_A, None), "only the reconnect replay forgets a session"
+
+
+# ==================== Stored-session renewal on refusal (unit) ====================
+
+
+_A_PAIR = AuthTokens(_A, "refresh-a")
+_A_NEW = AuthTokens(_A_RENEWED, "refresh-a2")
+
+
+def _revocation_in_progress() -> Any:
+    """A revocation of the stored refresh token in progress, as ``revoke_tokens()`` holds it."""
+    revocation: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    revocation.set_running_or_notify_cancel()
+    setattr(default_connection_class(), _P + "renewing", revocation)
+    return revocation
+
+
+def _end_revocation(revocation: Any) -> None:
+    """The revocation of :func:`_revocation_in_progress` succeeds: the refresh token is forgotten."""
+    SurrealDBConnectionManager._set_stored(AuthTokens(_A, None), expected=_A_PAIR, ending=revocation)
+    revocation.set_exception(SurrealDbAuthenticationError(connection_manager._REVOKED_TEXT))
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.usefixtures("http_shared")
+class TestHttp401StoredUnit:
+    """AC-7 (HTTP leg): a stored session refused with 401 is renewed with its refresh token, then the request made
+    once more; when it cannot be, the v0.50.0 401 error is raised, chained to why, and the session is kept."""
+
+    async def test_the_stored_session_is_renewed_then_the_request_replayed(self, http_shared: Any, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+        events = _auth_events()
+
+        assert await _client._sdk_call(client, lambda c: c.run()) == "ran"
+
+        assert [_pair(tokens) for tokens in refresher.calls] == [_pair(_A_PAIR)]
+        assert client.made == [_A, _A_RENEWED] and client.authenticated == [_A_RENEWED]
+        assert _stored() == _A_NEW and events == [_A_NEW]
+        stamp = SurrealDBConnectionManager._identity_of(client)
+        assert stamp is not None and stamp.kind == "stored"
+
+    async def test_a_session_another_task_renewed_is_taken_without_an_exchange(
+        self, http_shared: Any, fake_refresher: Any
+    ) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        SurrealDBConnectionManager._set_stored(_A_NEW)
+        client = http_shared("stored", access=_A)  # still sends the previous access token
+        client.token = _A
+
+        assert await _client._sdk_call(client, lambda c: c.run()) == "ran"
+
+        assert refresher.calls == []
+        assert client.authenticated == [_A_RENEWED]
+
+    async def test_a_revocation_in_progress_raises_the_401_error_and_keeps_the_session(
+        self, http_shared: Any, fake_refresher: Any
+    ) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+        revocation = _revocation_in_progress()
+        call = asyncio.ensure_future(_client._sdk_call(client, lambda c: c.run()))
+        await _settle()
+        assert not call.done(), "the replay waits for the revocation"
+        _end_revocation(revocation)
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await call
+
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert isinstance(caught.value.__cause__, SurrealDbAuthenticationError)
+        assert str(caught.value.__cause__) == connection_manager._REVOKED_TEXT
+        assert refresher.calls == [] and client.made == [_A] and client.authenticated == []
+        assert _stored() == AuthTokens(_A, None), "the 401 replay never forgets the session"
+
+    async def test_a_refused_renewal_raises_the_401_error_from_it(self, http_shared: Any, fake_refresher: Any) -> None:
+        fake_refresher(_FakeRefresher(_sdk.ServerError("NotAllowed", "There was a problem with authentication")))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert isinstance(caught.value.__cause__, SurrealDbAuthenticationError)
+        assert _stored() == AuthTokens(_A, None), "the renewal forgot the refused refresh token, not the session"
+
+    async def test_a_renewal_that_lost_its_connection_is_raised_with_nothing_run(
+        self, http_shared: Any, fake_refresher: Any
+    ) -> None:
+        fake_refresher(_FakeRefresher(_sdk.ConnectionUnavailableError("the connection is gone")))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert caught.value.may_have_run is False, "a 401 means nothing ran"
+        assert caught.value.__cause__ is not None and not isinstance(caught.value.__cause__, _sdk.HttpStatusError)
+        assert _stored() == _A_PAIR, "the pair is kept"
+
+    async def test_a_renewed_token_the_client_refuses_raises_the_401_error(self, http_shared: Any, fake_refresher: Any) -> None:
+        fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+        client.refused_tokens.add(_A_RENEWED)
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+        assert isinstance(caught.value.__cause__, _sdk.ServerError)
+        assert client.token == _A, "the client's token is put back"
+        assert client.made == [_A]
+
+    async def test_another_identity_stored_meanwhile_is_not_put_on_the_client(
+        self, http_shared: Any, fake_refresher: Any
+    ) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+        bob = AuthTokens(_B, "refresh-b")
+        SurrealDBConnectionManager._set_stored(bob)
+        with pytest.raises(SurrealDbConnectionError):
+            await _client._sdk_call(client, lambda c: c.run())
+        assert refresher.calls == [] and client.authenticated == []
+        assert _stored() == bob
+
+
+@pytest.mark.usefixtures("scripted")
+class TestStoredRenewalAtReconnectUnit:
+    """AC-7 (WebSocket leg): after a reconnect, a stored session the server refuses is renewed with its refresh
+    token and put back before any request; when it cannot be, it is forgotten by the access token the server refused,
+    so a pair rotated since stays."""
+
+    def _reconnected(self) -> tuple[_ScriptedWs, Any]:
+        client, state = _shared("stored", _A)
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client.refused.add(_A)
+        client._set_status("reconnecting")
+        _noted(client, None)
+        return client, state
+
+    async def test_the_refused_session_is_renewed_and_put_back_before_the_request(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh)))
+        client, state = self._reconnected()
+
+        assert await _client.query(client, "RETURN 1;") == 1
+
+        assert [_pair(tokens) for tokens in refresher.calls] == [_pair(_A_PAIR)]
+        assert [(method, first) for method, first, _, _ in client.requests if method == "authenticate"] == [
+            ("authenticate", _A),
+            ("authenticate", _A_RENEWED),
+        ]
+        assert client.data_requests()[-1] == "query"
+        assert _stored() == _A_NEW
+        assert state.checked == 1 and state.kind == "stored"
+        assert not _client.is_retired(client) and _cached() is client
+
+    async def test_without_renew_access_the_session_is_forgotten_without_an_exchange(
+        self, fake_refresher: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        monkeypatch.setattr(default_connection_class(), _P + "renew_access", False)
+        client, _ = self._reconnected()
+        with pytest.raises(SurrealDbAuthenticationError, match="stored session was refused"):
+            await _client.query(client, "RETURN 1;")
+        assert refresher.calls == []
+        assert _stored() is None
+        assert _client.is_retired(client)
+
+    async def test_a_revocation_in_progress_forgets_the_session_it_left(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        client, _ = self._reconnected()
+        revocation = _revocation_in_progress()
+        request = asyncio.ensure_future(_client.query(client, "RETURN 1;"))
+        await _settle()
+        assert not request.done(), "the check waits for the revocation"
+        _end_revocation(revocation)
+
+        with pytest.raises(SurrealDbAuthenticationError) as caught:
+            await request
+
+        assert str(caught.value) == connection_manager._STORED_REFUSED_TEXT
+        assert str(caught.value.__cause__) == connection_manager._REVOKED_TEXT
+        assert refresher.calls == []
+        assert _stored() is None, "forgotten by the refused access token, whatever its refresh token now"
+        assert _client.is_retired(client) and _cached() is None
+
+    async def test_a_pair_rotated_meanwhile_survives_the_refusal(self, fake_refresher: Any) -> None:
+        rotated = AuthTokens(_A_RENEWED, "rotated-by-another-loop")
+        fake_refresher(
+            _FakeRefresher(
+                _sdk.ServerError("NotAllowed", "There was a problem with authentication"),
+                before_answer=lambda: SurrealDBConnectionManager._set_stored(rotated),
+            )
+        )
+        client, _ = self._reconnected()
+        with pytest.raises(SurrealDbAuthenticationError, match="stored session was refused"):
+            await _client.query(client, "RETURN 1;")
+        assert _stored() == rotated
+        assert _client.is_retired(client)
+
+    async def test_a_refused_renewal_forgets_the_session(self, fake_refresher: Any) -> None:
+        fake_refresher(_FakeRefresher(_sdk.ServerError("NotAllowed", "There was a problem with authentication")))
+        client, _ = self._reconnected()
+        with pytest.raises(SurrealDbAuthenticationError) as caught:
+            await _client.query(client, "RETURN 1;")
+        assert isinstance(caught.value.__cause__, SurrealDbAuthenticationError)
+        assert _stored() is None
+
+    async def test_a_renewal_that_lost_its_connection_decides_nothing_and_keeps_the_pair(self, fake_refresher: Any) -> None:
+        answers: list[Any] = [
+            _sdk.ConnectionUnavailableError("the connection is gone"),
+            _sdk.Tokens(_A_NEW.access, _A_NEW.refresh),
+        ]
+        refresher = _FakeRefresher(None)
+
+        async def refresh(tokens: Any) -> Any:
+            refresher.calls.append(tokens)
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                client._set_status("connected", "3.3.5")
+                client._set_status("reconnecting")  # the connection drops again: the next reconnect decides
+                _noted(client, None)
+                raise answer
+            return answer
+
+        refresher.refresh = refresh  # type: ignore[method-assign]
+        fake_refresher(refresher)
+        client, state = self._reconnected()
+
+        assert await _client.query(client, "RETURN 1;") == 1
+
+        assert len(refresher.calls) == 2
+        assert state.checked == state.generation == 2
+        assert _stored() == _A_NEW
+
+
+# ==================== HTTP 401: one replay (E2E) ====================
+
+
+_R401_USER = "res_401_owner"
+_R401_PASSWORD = "r401-passphrase"
+_R401_TABLE = "res_401_row"
+_R401_ACCESS = "res_401_acct"
+
+
+def _replacements_spy(monkeypatch: pytest.MonkeyPatch, connection: Any) -> list[Any]:
+    """The clients *connection* replaced after a 401, from now on."""
+    replaced: list[Any] = []
+    replace = connection._open_replacement
+
+    async def counting(cls: Any, client: Any) -> Any:
+        replaced.append(client)
+        return await replace(client)
+
+    monkeypatch.setattr(connection, "_open_replacement", classmethod(counting))
+    return replaced
+
+
+async def _redefine_user(root: Any) -> None:
+    """The configured user removed and defined again with the same password: the tokens issued before are refused."""
+    await _client.query(root, f"REMOVE USER IF EXISTS {_R401_USER} ON ROOT;")
+    await _client.query(root, f"DEFINE USER {_R401_USER} ON ROOT PASSWORD '{_R401_PASSWORD}' ROLES OWNER;")
+
+
+class TestHttp401E2E:
+    """AC-9: over HTTP, the requests the server refuses with 401 for the configured identity run once, on one new
+    client signed in afresh; a stored session without a refresh token is not replayed."""
+
+    @contextlib.asynccontextmanager
+    async def _configured_http(self) -> AsyncIterator[tuple[Any, Any]]:
+        """A temporary root user configured on the HTTP connection ``r401``: the root client and that connection."""
+        manager = SurrealDBConnectionManager
+        async with orm_client(_R401_TABLE) as root:
+            await _redefine_user(root)
+            await _client.query(root, f"DEFINE TABLE {_R401_TABLE} SCHEMALESS PERMISSIONS FULL;")
+            try:
+                async with CuttableProxy() as proxy:
+                    manager.add_connection(
+                        "r401",
+                        url=proxy.url("http"),
+                        user=_R401_USER,
+                        password=_R401_PASSWORD,
+                        namespace="ns",
+                        database="db",
+                    )
+                    try:
+                        yield root, manager._manager_for("r401")
+                    finally:
+                        await manager.remove_connection("r401")
+            finally:
+                with contextlib.suppress(Exception):
+                    await _client.query(root, f"REMOVE USER IF EXISTS {_R401_USER} ON ROOT;")
+
+    async def test_a_burst_refused_for_the_configured_identity_runs_once_on_one_new_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manager = SurrealDBConnectionManager
+        async with self._configured_http() as (root, connection):
+            replaced = _replacements_spy(monkeypatch, connection)
+            async with manager.using("r401"):
+                old = await manager.get_client()
+                assert await _client.query(old, "RETURN $token.ID;") == _R401_USER
+                closes: list[int] = []
+                close = old.close
+
+                async def counting_close() -> None:
+                    closes.append(1)
+                    await close()
+
+                monkeypatch.setattr(old, "close", counting_close)
+                await _redefine_user(root)
+
+                await asyncio.gather(*(_client.create(old, _sdk.RecordID(_R401_TABLE, f"r{i}"), {}) for i in range(10)))
+
+                assert replaced == [old], "one new client for the whole burst"
+                new = await manager.get_client()
+                assert new is not old
+                assert await _client.query(new, "RETURN $token.ID;") == _R401_USER
+                async with asyncio.timeout(5):
+                    while not closes:
+                        await asyncio.sleep(0.02)
+            rows = await _client.query(root, f"SELECT VALUE record::id(id) FROM {_R401_TABLE};")
+            assert sorted(rows) == sorted(f"r{i}" for i in range(10)), "each request ran exactly once"
+
+    async def test_a_buffered_transaction_refused_with_401_commits_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        manager = SurrealDBConnectionManager
+        async with self._configured_http() as (root, connection):
+            replaced = _replacements_spy(monkeypatch, connection)
+            async with manager.using("r401"):
+                old = await manager.get_client()
+                assert await _client.query(old, "RETURN 1;") == 1
+                await _redefine_user(root)
+                async with manager.transaction() as tx:
+                    for i in range(3):
+                        await tx.add(f"CREATE {_R401_TABLE}:t{i};")
+                assert len(replaced) == 1
+            rows = await _client.query(root, f"SELECT VALUE record::id(id) FROM {_R401_TABLE};")
+            assert sorted(rows) == ["t0", "t1", "t2"]
+
+    async def test_without_renew_access_a_refused_request_raises_and_does_not_run(self) -> None:
+        manager = SurrealDBConnectionManager
+        async with self._configured_http() as (root, connection):
+            manager.add_connection(
+                "r401_fixed",
+                url=connection.get_url(),
+                user=_R401_USER,
+                password=_R401_PASSWORD,
+                namespace="ns",
+                database="db",
+                renew_access=False,
+            )
+            try:
+                async with manager.using("r401_fixed"):
+                    old = await manager.get_client()
+                    assert await _client.query(old, "RETURN 1;") == 1
+                    await _redefine_user(root)
+                    with pytest.raises(SurrealDbConnectionError) as caught:
+                        await _client.create(old, _sdk.RecordID(_R401_TABLE, "fixed"), {})
+                    assert caught.value.retryable is False and caught.value.may_have_run is False
+                    assert await manager.get_client() is old
+            finally:
+                await manager.remove_connection("r401_fixed")
+            assert await _client.query(root, f"SELECT VALUE record::id(id) FROM {_R401_TABLE};") == []
+
+    @pytest.mark.usefixtures("no_session")
+    async def test_a_stored_session_without_a_refresh_token_is_not_replayed(self) -> None:
+        manager = SurrealDBConnectionManager
+        try:
+            async with _exchange_server("http") as (_proxy, client, _refreshable):
+                head = f"DEFINE ACCESS {_R401_ACCESS} ON DATABASE TYPE RECORD {_EXCHANGE_SIGNUP}"
+                await _client.query(client, f"REMOVE ACCESS IF EXISTS {_R401_ACCESS} ON DATABASE;")
+                await _client.query(client, f"{head} DURATION FOR TOKEN 1h, FOR SESSION 1h;")
+                tokens = await manager.signup(
+                    access=_R401_ACCESS,
+                    variables={"email": f"{uuid4().hex}@example.test", "pass": _EXCHANGE_PASSWORD},
+                )
+                assert tokens.refresh is None
+                async with manager.ephemeral_client() as other:
+                    await other.signin({"username": "root", "password": "root"})
+                    await other.use("ns", "db")
+                    # A new signing key: the tokens issued before are refused.
+                    await _client.query(other, f"REMOVE ACCESS {_R401_ACCESS} ON DATABASE;")
+                    await _client.query(other, f"{head} DURATION FOR TOKEN 1h, FOR SESSION 1h;")
+
+                with pytest.raises(SurrealDbConnectionError) as caught:
+                    await _client.create(client, _sdk.RecordID(_EXCHANGE_TABLE, "refused"), {})
+
+                assert caught.value.retryable is False and caught.value.may_have_run is False
+                assert manager.get_session_token() == tokens.access, "only the reconnect replay forgets a session"
+                assert await manager.get_client() is client
+        finally:
+            async with orm_client(_EXCHANGE_TABLE) as root:
+                with contextlib.suppress(Exception):
+                    await _client.query(root, f"REMOVE ACCESS IF EXISTS {_R401_ACCESS} ON DATABASE;")
+            await SurrealDBConnectionManager.unset_connection()
+
+
+# ==================== Stored-session renewal on refusal (E2E, expiry) ====================
+
+
+_RENEW_ACCESS = "res_renew_acct"
+
+
+async def _short_refreshable_session(client: Any) -> AuthTokens:
+    """A record user of an access method whose tokens last 1 s and come with a refresh token, signed up and stored;
+    skips on a server without refresh tokens (SurrealDB 2.x)."""
+    if not client.is_feature_supported(_sdk.Features.REFRESH_TOKENS):
+        pytest.skip("refresh tokens need SurrealDB 3.x")
+    await _client.query(client, f"REMOVE ACCESS IF EXISTS {_RENEW_ACCESS} ON DATABASE;")
+    await _client.query(
+        client,
+        f"DEFINE ACCESS {_RENEW_ACCESS} ON DATABASE TYPE RECORD {_EXCHANGE_SIGNUP} "
+        "WITH REFRESH DURATION FOR TOKEN 1s, FOR SESSION 1h, FOR GRANT 1h;",
+    )
+    tokens = await SurrealDBConnectionManager.signup(
+        access=_RENEW_ACCESS, variables={"email": f"{uuid4().hex}@example.test", "pass": _EXCHANGE_PASSWORD}
+    )
+    assert tokens.refresh is not None
+    return tokens
+
+
+async def _drop_renew_access() -> None:
+    async with orm_client(_EXCHANGE_TABLE, _LIVE_TABLE) as root:
+        with contextlib.suppress(Exception):
+            await _client.query(root, f"REMOVE ACCESS IF EXISTS {_RENEW_ACCESS} ON DATABASE;")
+    await SurrealDBConnectionManager.unset_connection()
+
+
+def _exchanges(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The refresh tokens the manager spends from now on, in order."""
+    spent: list[str] = []
+    refresh = _client.refresh
+
+    async def counting(client: Any, access: str, refresh_token: str) -> Any:
+        spent.append(refresh_token)
+        return await refresh(client, access, refresh_token)
+
+    monkeypatch.setattr(_client, "refresh", counting)
+    return spent
+
+
+@pytest.mark.usefixtures("no_session", "fast_streams")
+class TestStoredRenewalExpiryE2E:
+    """AC-7 (E4, E5, E6): a stored session whose access token expired is renewed once with its refresh token when the
+    server refuses it, and the requests run as the same user; with ``renew_access=False`` it is forgotten."""
+
+    async def test_e4_a_websocket_reconnect_renews_the_expired_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST) as (proxy, client, _refreshable):
+                await _define_live_table(client)
+                first = await _short_refreshable_session(client)
+                record, _access = await _client.query(client, _WHO)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                async with ResLiveRow.objects().live() as stream:
+                    old = stream.live_id
+                    await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+                    watch = _Watch(client)
+                    before = await watch.cut(proxy)
+
+                    answers = await asyncio.wait_for(asyncio.gather(*(_client.query(client, _WHO) for _ in range(3))), 15)
+
+                    assert answers == [[record, _RENEW_ACCESS]] * 3
+                    assert spent == [first.refresh], "the refresh token is spent once"
+                    assert _requests_sent(proxy, "refresh") == 1
+                    assert "refresh" not in proxy.log[0].methods() and "refresh" not in proxy.log[before].methods()
+                    renewed = _stored()
+                    assert renewed is not None and renewed.access != first.access and renewed.refresh != first.refresh
+                    assert events == [renewed]
+                    assert await SurrealDBConnectionManager.get_client() is client
+                    await _moved(stream, old)
+                    await ResLiveRow(id="after", n=1).save()
+                    assert (await _next(stream)).record_id.split(":", 1)[-1] == "after"
+        finally:
+            await _drop_renew_access()
+
+    async def test_e5_an_http_request_refused_with_401_runs_once_after_the_renewal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        try:
+            async with _exchange_server("http") as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                await _client.create(client, _sdk.RecordID(_EXCHANGE_TABLE, "e5"), {"n": 1})
+
+                assert spent == [first.refresh]
+                renewed = _stored()
+                assert renewed is not None and renewed.access != first.access and renewed.refresh != first.refresh
+                assert events == [renewed]
+                assert await SurrealDBConnectionManager.get_client() is client
+                rows = await _client.query(client, f"SELECT VALUE record::id(id) FROM {_EXCHANGE_TABLE} WHERE n = 1;")
+                assert rows == ["e5"]
+                # The token the ORM stored is the live one.
+                again = await SurrealDBConnectionManager.signin(access=_RENEW_ACCESS, refresh=renewed.refresh, store=False)
+                assert again.access
+        finally:
+            await _drop_renew_access()
+
+    async def test_e6_without_renew_access_the_expired_session_is_forgotten(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=_FAST, renew_access=False) as (proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+                watch = _Watch(client)
+                await watch.cut(proxy)
+
+                outcomes = await asyncio.wait_for(
+                    asyncio.gather(*(_client.query(client, _WHO) for _ in range(3)), return_exceptions=True), 15
+                )
+
+                assert all(isinstance(outcome, SurrealDbAuthenticationError) for outcome in outcomes), outcomes
+                assert spent == [] and _requests_sent(proxy, "refresh") == 0
+                assert SurrealDBConnectionManager.get_session_token() is None
+                fresh = await SurrealDBConnectionManager.get_client()
+                assert fresh is not client
+                assert await _client.query(fresh, "RETURN [$auth.id, $token.ID];") == [None, "root"]
+                assert first.refresh is not None
+        finally:
+            await _drop_renew_access()

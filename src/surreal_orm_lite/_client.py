@@ -31,7 +31,10 @@ reached) and any other ``TransportError`` are retryable, but for an ``HttpStatus
 (``ServerError`` and its subclasses) pass through unchanged. Every SDK call is made by ``_sdk_call(client, op)``
 (v0.51.0), which maps these errors, sets ``may_have_run`` (the request was handed to the transport and its answer
 never came: a lost connection or a deadline after the request was let through, or over HTTP after the client
-connected) and counts the call on its client while it runs (``in_flight()``).
+connected) and counts the call on its client while it runs (``in_flight()``). A request a shared HTTP client sent
+and the server refused with 401 is made once more when the connection renews access (``renew_access``): on a new
+client for the configured identity, on the same client once the stored session is renewed; never twice, since a 401
+means the server ran nothing.
 
 Retired clients (v0.50.0): SDK 3.0's WebSocket client opens a new socket on any request made once its socket is gone,
 and that socket carries none of the session the ORM set up (namespace, database, stored session). ``retire()`` makes a client
@@ -183,8 +186,21 @@ async def _sdk_call(client: Any, op: Callable[[Any], Awaitable[_T]]) -> _T:
     """Run the SDK call ``op(client)``: counted in :func:`in_flight` while it runs, its transport and response errors
     re-raised as ``SurrealDbConnectionError`` (see the module docstring), ``may_have_run`` set.
 
-    *op* takes the client, so that the same call can be made on another one.
+    *op* takes the client, so that the same call can be made on another one: a request a shared HTTP client sent and
+    the server refused with 401 is made once more, on the client its owner answers (:func:`_replay_target`). A 401
+    means the server ran nothing, so the request never runs twice; a second refusal is raised.
     """
+    try:
+        return await _sdk_call_once(client, op)
+    except SurrealDbConnectionError as refused:
+        target = await _replay_target(client, refused)
+        if target is None:
+            raise
+    return await _sdk_call_once(target, op)
+
+
+async def _sdk_call_once(client: Any, op: Callable[[Any], Awaitable[_T]]) -> _T:
+    """:func:`_sdk_call` without the replay of a refused HTTP request."""
     reached = _reached_transport.set(False)
     _count(client, 1)
     try:
@@ -194,6 +210,22 @@ async def _sdk_call(client: Any, op: Callable[[Any], Awaitable[_T]]) -> _T:
     finally:
         _count(client, -1)
         _reached_transport.reset(reached)
+
+
+async def _replay_target(client: Any, refused: SurrealDbConnectionError) -> Any:
+    """The client to make a refused request on once more, or ``None`` to raise *refused* (v0.51.0).
+
+    Only an HTTP 401 answered to a shared client whose connection renews its identity (``renew_access``) is replayed:
+    its owner (:meth:`GuardOwner._http_refused`) decides by what it put on the client, and may raise instead.
+    """
+    cause = refused.__cause__
+    if not isinstance(cause, HttpStatusError) or cause.status != 401:
+        return None
+    state = state_of(client)
+    if state is None or not state.renew_access:
+        return None
+    owner = state.owner()
+    return None if owner is None else await owner._http_refused(client, state, refused)
 
 
 #: aiohttp's errors for a request that never reached the server (no connection was made), matched by name in the MRO
@@ -593,10 +625,18 @@ class ClientState:
     It holds hashes and the configured user's name only, never a token or a password.
 
     :param epoch: the connection's settings epoch when the client was built.
+    :param owner: the connection manager that built the client (kept as a weak reference).
+    :param renew_access: whether the connection renews the client's identity when the server refuses it: an HTTP
+        request refused with 401 is then made once more (:func:`_sdk_call`).
     """
 
-    def __init__(self, *, epoch: int) -> None:
+    def __init__(self, *, epoch: int, owner: "GuardOwner | None" = None, renew_access: bool = False) -> None:
         self.epoch = epoch
+        self._owner = None if owner is None else weakref.ref(owner)
+        self.renew_access = renew_access
+        #: The client opened in place of this one after the server refused its credentials (HTTP 401), while it opens
+        #: and once it is open: every request refused on this client is made on that same one.
+        self.replacement: asyncio.Future[Any] | None = None
         #: What the manager last put on the client (``None`` until it stamps it).
         self.kind: StampKind | None = None
         #: The manager's last stamp of the client.
@@ -604,6 +644,10 @@ class ClientState:
         #: The identity the server must confirm for the client: a hashed identity key for a session, or
         #: ``("configured", user)`` for the configured identity.
         self.expected: str | tuple[str, str | None] | None = None
+
+    def owner(self) -> "GuardOwner | None":
+        """The connection manager that built the client, while it exists."""
+        return None if self._owner is None else self._owner()
 
 
 #: The statement the guard asks the server after a reconnect, to confirm which identity the client's own session runs
@@ -647,6 +691,11 @@ class GuardOwner(Protocol):
         """Announce the client's *event* to the connection's ``on()`` listeners, with *args*."""
         ...  # pragma: no cover
 
+    async def _http_refused(self, client: Any, state: ClientState, refused: SurrealDbConnectionError) -> Any:
+        """The server refused a request of the shared HTTP *client* with 401 (*refused*, the error raised for it):
+        the client to make it on once more, or ``None`` to raise *refused*."""
+        ...  # pragma: no cover
+
 
 def _copy_error(error: BaseException) -> BaseException:
     """A copy of *error* to raise in one more task: the same class, message, attributes and cause, no traceback."""
@@ -663,9 +712,8 @@ class _Guard(ClientState):
     """
 
     def __init__(self, client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: GuardOwner | None) -> None:
-        super().__init__(epoch=epoch)
+        super().__init__(epoch=epoch, owner=owner)
         self._client = weakref.ref(client)
-        self._owner = None if owner is None else weakref.ref(owner)
         self.sdk_reconnect = sdk_reconnect
         self.dropped = dropped
         #: How many times the client's reader stopped (a drop or a close).
@@ -972,11 +1020,15 @@ def state_of(client: Any) -> ClientState | None:
     return found if isinstance(found, ClientState) else None
 
 
-def track(client: Any, *, epoch: int) -> ClientState | None:
-    """Give the shared HTTP *client* its :class:`ClientState` (v0.51.0); a no-op for any other object."""
+def track(client: Any, *, epoch: int, owner: GuardOwner | None = None, renew_access: bool = False) -> ClientState | None:
+    """Give the shared HTTP *client* its :class:`ClientState` (v0.51.0); a no-op for any other object.
+
+    :param owner: the connection manager, asked what to do with a request the server refused with 401.
+    :param renew_access: the connection's setting: without it, such a request is never made again.
+    """
     if SdkAsyncHttpConnection is None or not isinstance(client, SdkAsyncHttpConnection):
         return None
-    state = ClientState(epoch=epoch)
+    state = ClientState(epoch=epoch, owner=owner, renew_access=renew_access)
     client._orm_state = state  # type: ignore[attr-defined]
     return state
 
