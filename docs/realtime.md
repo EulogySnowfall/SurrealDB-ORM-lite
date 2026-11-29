@@ -117,9 +117,12 @@ iterate a `live()` stream.
 ### Surviving a dropped connection
 
 Since v0.21.0 a `live()` or `watch()` stream survives a WebSocket that drops — a network
-failure, a server restart, a proxy timing out. The ORM notices within milliseconds, opens a new
-connection (signed in, session restored), sends the same live query again and carries on: an
-`async for` parked on the stream simply receives the next event later. `stream.live_id` changes.
+failure, a server restart, a proxy timing out. The ORM notices within milliseconds, sends the same live query again
+once the connection is back and carries on: an `async for` parked on the stream simply receives the next event later.
+`stream.live_id` changes. Since v0.51.0 the SDK reconnects the same client
+([connections](connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)), so the stream
+resubscribes on that client once its identity is confirmed; when the SDK gives up, the stream resubscribes on a new
+client, as with `reconnect=False`.
 
 ```python
 async def catch_up(old_id, new_id):
@@ -149,28 +152,37 @@ async with Order.objects().filter(status="open").live(on_reconnect=catch_up) as 
   longer that identity (another stored token, other connection settings, a refused session
   replay), the stream ends with `SurrealDbAuthenticationError` instead of resubscribing as
   somebody else. The comparison is on the settings themselves, so changing them and changing them
-  back — or `signin()` then `invalidate()` — counts as no change. It is per connection, so another
-  event loop's identity changes do not leak in. Identity changes made directly on the SDK client
-  are not seen by the ORM.
+  back — or `signin()` then `invalidate()` — counts as no change; since v0.51.0 a renewed token, or the same user
+  signing in again, is no change either (the identity is the token's user, access method, namespace and database).
+  It is per connection, so another event loop's identity changes do not leak in. Identity changes made directly on
+  the SDK client are not seen by the ORM and, since v0.51.0, do not survive a reconnect
+  ([connections](connections.md#raw-identity-calls-on-a-get_client-client)).
+- **`store=False` streams (v0.51.0).** A stream opened under `signin(..., store=False)` resubscribes on the same client
+  after a reconnect, while that client still carries the identity it was opened under. After the SDK gave up, or once
+  another identity was set on the client, it ends with `SurrealDbAuthenticationError`.
 - **`auto_resubscribe=False`** ends the stream on a drop with `SurrealDbConnectionError`, as does
   any secondary reader from `subscribe_live(uuid)`, which is tied to one uuid. Before v0.21.0
   they all waited forever.
 - **Teardowns you ask for still end the stream.** `kill()`, leaving the block,
   `close_connection()`, `reconnect()`, `set_url(reconnect=True)` — none of them triggers a
-  resubscribe. `stop()` during a reconnect cancels it.
+  resubscribe. `stop()` during a reconnect cancels it. A `stop()`, a `kill()` or the end of a `watch()` block made
+  while the SDK reconnects keeps the shared client: the live query died with the socket, and the other streams of the
+  client carry on.
 - A silent network loss with no TCP reset is noticed by the WebSocket keepalive, within about
   40 s.
 
-The connection manager benefits too: `get_client()` now replaces a dropped WebSocket client
-instead of handing back a dead one, and concurrent callers share one new connection. A request
-that was already in flight when the socket dropped still fails — with a retryable `SurrealDbConnectionError` since
-v0.50.0 (SDK 2.0 raised its own `KeyError`) — because retrying arbitrary queries is planned for v0.51.0 (connection
-resilience).
+The connection manager benefits too: since v0.51.0 the requests made while the connection is down wait for the
+reconnect and then run on the same client; with `reconnect=False`, `get_client()` replaces a dropped WebSocket client
+instead of handing back a dead one, and concurrent callers share one new connection. A request that was already in
+flight when the socket dropped still fails, with a retryable `SurrealDbConnectionError` whose `may_have_run` is `True`
+(it may have run on the server): the ORM never sends it again
+([connections](connections.md#what-a-drop-does)).
 
 **One exception: an identity the manager does not store.** `signin()`, `signup()` and
 `authenticate()` with `store=False` change the connection's own identity (that is the SDK's
-behaviour) without telling the manager to restore it. If that connection drops, a new one could
-only come back as the configured user — a silent change of privileges. So every call on that
+behaviour) without telling the manager to restore it. Since v0.51.0 it comes back on the same client after a
+reconnect, while its token is valid; when it cannot (the SDK gave up, the token expired, `reconnect=False`), a new
+client could only come back as the configured user — a silent change of privileges. So every call on that
 event loop raises `SurrealDbAuthenticationError` until the application chooses: sign in or
 authenticate again, `invalidate()`, or `reconnect()`/`close_connection()` to continue as the
 configured user. Live streams on that connection end the same way. To mint tokens for other

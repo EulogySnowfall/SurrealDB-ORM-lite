@@ -58,6 +58,7 @@ guide says so and [Compatibility](compatibility.md) lists every difference. Comi
   - [Context Manager](connections.md#context-manager)
   - [Connections and event loops](connections.md#connections-and-event-loops)
   - [30. Multiple databases (`add_connection()`, `using()`)](connections.md#30-multiple-databases-add_connection-using)
+  - [42. Connection resilience (reconnect, token renewal, status and events)](connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)
 - **[Embedded engine](embedded.md)**
   - [26. Embedded engine and test fixtures](embedded.md#26-embedded-engine-and-test-fixtures)
 - **[Schema and DDL](schema.md)**
@@ -132,6 +133,7 @@ The guides keep the section numbers of the manual, so a reference such as "secti
 | [39. Migrations (`makemigrations()`, `MigrationExecutor`, operations)](migrations.md#39-migrations-makemigrations-migrationexecutor-operations)                                                         | Migrations                    |
 | [40. Command line (`surreal-orm-lite`)](cli.md#40-command-line-surreal-orm-lite)                                                                                                                        | Command line                  |
 | [41. Test data factories (`ModelFactory`, `Faker`) and the pytest plugin](testing.md#41-test-data-factories-modelfactory-faker-and-the-pytest-plugin)                                                   | Testing                       |
+| [42. Connection resilience (reconnect, token renewal, status and events)](connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)                                            | Connections                   |
 
 ## Other documents
 

@@ -19,7 +19,7 @@ Every database call is a coroutine. Models subclass `BaseSurrealModel`; queries 
 - [Stored functions and events](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/functions-and-events.md): call_function(), DEFINE EVENT and DEFINE FUNCTION from Python
 - [Authentication](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/authentication.md): signin and signup, record access, AuthenticatedUserMixin
 - [Live queries and change feeds](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/realtime.md): live queries, typed streams, auto-resubscribe, change feeds
-- [Connections](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/connections.md): the connection manager, event loops, several databases
+- [Connections](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/connections.md): the connection manager, event loops, several databases, connection resilience (reconnect on by default, may_have_run, token renewal with the refresh token owned by the ORM, status and events)
 - [Embedded engine](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/embedded.md): mem:// and surrealkv:// in-process databases, test fixtures
 - [Schema and DDL](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/schema.md): schema introspection, materialized views, table DDL and permissions
 - [Search](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/search.md): full-text (BM25), vector (KNN, HNSW) and hybrid search

@@ -51,7 +51,7 @@
 | v0.39.0           | Tier 3 — Command line (`surreal-orm-lite`)          | Done    |
 | v0.40.0           | Tier 3 — Test fixtures & factories                  | Done    |
 | v0.50.0           | Official SDK 3.0 and SurrealDB 4.x                  | Done    |
-| v0.51.0           | SDK 3.0 — Connection resilience ³                   | Planned |
+| v0.51.0           | SDK 3.0 — Connection resilience ³                   | Done    |
 | v0.52.0           | SDK 3.0 — Typed errors, per-statement results ³     | Planned |
 | v0.53.0           | SDK 3.0 — Sessions and transaction options ³        | Planned |
 | v0.54.0           | SDK 3.0 — Streaming QuerySet iteration ³            | Planned |
@@ -147,57 +147,64 @@ the bare form `fn::name($args);` — never `RETURN fn::name(…)`, which silentl
 
 > Note: the official SDK 3.0 is still single-connection; a true connection pool is a future
 > _tentative_ (client-side pool of official connections), not an SDK-native primitive. Its native
-> reconnection and token renewal are adopted by v0.51.0 (#422).
+> reconnection and token renewal are adopted since v0.51.0 (#422).
 
 ---
 
 ## SurrealDB-ORM vs SurrealDB-ORM-lite Comparison
 
-| Feature                       | ORM (full) | ORM-lite                                  |
-| ----------------------------- | ---------- | ----------------------------------------- |
-| Supported SurrealDB           | 3.x only   | **2.6/2.7 + 3.2/3.3**                     |
-| CRUD & QuerySet               | yes        | v0.2.0                                    |
-| Aggregations & GROUP BY       | yes        | v0.3.0                                    |
-| Model Signals                 | yes        | v0.4.0                                    |
-| Bulk Operations               | yes        | v0.5.0                                    |
-| Q Objects (OR/AND/NOT)        | yes        | v0.5.0                                    |
-| Parameterized filters         | yes        | v0.5.0                                    |
-| Relations & Graph             | yes        | v0.6.0                                    |
-| FETCH clause                  | yes        | v0.6.0                                    |
-| Transactions (`tx=`)          | yes        | ✅ v0.8 core, v0.9 QuerySet               |
-| `upsert` / `update_or_create` | yes        | ✅ v0.10.0                                |
-| `call_function()` (`fn::`)    | yes        | ✅ v0.15.0                                |
-| Atomic field/array ops        | yes        | ✅ v0.11.0                                |
-| Retry on conflict             | yes        | ✅ v0.12.0                                |
-| SurrealFunc & server values   | yes        | ✅ v0.13.0                                |
-| Computed fields               | yes        | ✅ v0.14.0                                |
-| `call_function()`             | yes        | ✅ v0.15.0                                |
-| JWT Authentication            | yes        | ✅ v0.16.0 (connection)                   |
-| Model-level auth mixin        | yes        | ✅ v0.17.0                                |
-| Field aliases & DX            | yes        | ✅ v0.18.0                                |
-| Live queries (raw notifs)     | yes        | ✅ v0.19.0                                |
-| Typed live queries            | yes        | ✅ v0.20.0                                |
-| Live auto-resubscribe / CDC   | yes        | ✅ v0.21.0                                |
-| Native typed relations        | yes        | ✅ v0.22.0                                |
-| Rich field types              | yes        | ✅ v0.23.0                                |
-| Geospatial fields             | yes        | ✅ v0.24.0                                |
-| Embedded / versioned engine   | no         | ✅ v0.25 – v0.26                          |
-| Subqueries                    | yes        | ✅ v0.27.0                                |
-| Query cache (TTL)             | yes        | ✅ v0.28.0                                |
-| Multi-database                | yes        | ✅ v0.29.0                                |
-| Schema introspection          | yes        | ✅ v0.30.0                                |
-| DEFINE EVENT                  | yes        | ✅ v0.31.0                                |
-| Materialized views            | yes        | ✅ v0.32.0                                |
-| TYPE RELATION enforcement     | yes        | ✅ v0.33.0                                |
-| Model table DDL               | yes        | ✅ v0.34.0 (`define_table()`)             |
-| Full-Text Search (BM25)       | yes        | ✅ v0.35.0                                |
-| Vector Search (KNN/HNSW)      | yes        | ✅ v0.36.0                                |
-| Hybrid Search (RRF)           | yes        | ✅ v0.37.0                                |
-| Migrations & CLI              | yes        | ✅ v0.38.0 (migrations), ✅ v0.39.0 (CLI) |
-| Test fixtures & factories     | yes        | ✅ v0.25.0 + ✅ v0.40.0                   |
-| QueryLogger / profiling       | yes        | v0.59.0                                   |
-| Custom SDK (`surreal_sdk`)    | yes        | never                                     |
-| CBOR protocol internals       | yes        | never                                     |
+| Feature                                                                                                           | ORM (full)                             | ORM-lite                                                                            |
+| ----------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------- |
+| Supported SurrealDB                                                                                               | 3.x only                               | **2.6/2.7 + 3.2/3.3**                                                               |
+| CRUD & QuerySet                                                                                                   | yes                                    | v0.2.0                                                                              |
+| Aggregations & GROUP BY                                                                                           | yes                                    | v0.3.0                                                                              |
+| Model Signals                                                                                                     | yes                                    | v0.4.0                                                                              |
+| Bulk Operations                                                                                                   | yes                                    | v0.5.0                                                                              |
+| Q Objects (OR/AND/NOT)                                                                                            | yes                                    | v0.5.0                                                                              |
+| Parameterized filters                                                                                             | yes                                    | v0.5.0                                                                              |
+| Relations & Graph                                                                                                 | yes                                    | v0.6.0                                                                              |
+| FETCH clause                                                                                                      | yes                                    | v0.6.0                                                                              |
+| Transactions (`tx=`)                                                                                              | yes                                    | ✅ v0.8 core, v0.9 QuerySet                                                         |
+| `upsert` / `update_or_create`                                                                                     | yes                                    | ✅ v0.10.0                                                                          |
+| `call_function()` (`fn::`)                                                                                        | yes                                    | ✅ v0.15.0                                                                          |
+| Atomic field/array ops                                                                                            | yes                                    | ✅ v0.11.0                                                                          |
+| Retry on conflict                                                                                                 | yes                                    | ✅ v0.12.0                                                                          |
+| SurrealFunc & server values                                                                                       | yes                                    | ✅ v0.13.0                                                                          |
+| Computed fields                                                                                                   | yes                                    | ✅ v0.14.0                                                                          |
+| `call_function()`                                                                                                 | yes                                    | ✅ v0.15.0                                                                          |
+| JWT Authentication                                                                                                | yes                                    | ✅ v0.16.0 (connection)                                                             |
+| Model-level auth mixin                                                                                            | yes                                    | ✅ v0.17.0                                                                          |
+| Field aliases & DX                                                                                                | yes                                    | ✅ v0.18.0                                                                          |
+| Live queries (raw notifs)                                                                                         | yes                                    | ✅ v0.19.0                                                                          |
+| Typed live queries                                                                                                | yes                                    | ✅ v0.20.0                                                                          |
+| Live auto-resubscribe / CDC                                                                                       | yes                                    | ✅ v0.21.0                                                                          |
+| Native typed relations                                                                                            | yes                                    | ✅ v0.22.0                                                                          |
+| Rich field types                                                                                                  | yes                                    | ✅ v0.23.0                                                                          |
+| Geospatial fields                                                                                                 | yes                                    | ✅ v0.24.0                                                                          |
+| Embedded / versioned engine                                                                                       | no                                     | ✅ v0.25 – v0.26                                                                    |
+| Subqueries                                                                                                        | yes                                    | ✅ v0.27.0                                                                          |
+| Query cache (TTL)                                                                                                 | yes                                    | ✅ v0.28.0                                                                          |
+| Multi-database                                                                                                    | yes                                    | ✅ v0.29.0                                                                          |
+| Schema introspection                                                                                              | yes                                    | ✅ v0.30.0                                                                          |
+| DEFINE EVENT                                                                                                      | yes                                    | ✅ v0.31.0                                                                          |
+| Materialized views                                                                                                | yes                                    | ✅ v0.32.0                                                                          |
+| TYPE RELATION enforcement                                                                                         | yes                                    | ✅ v0.33.0                                                                          |
+| Model table DDL                                                                                                   | yes                                    | ✅ v0.34.0 (`define_table()`)                                                       |
+| Full-Text Search (BM25)                                                                                           | yes                                    | ✅ v0.35.0                                                                          |
+| Vector Search (KNN/HNSW)                                                                                          | yes                                    | ✅ v0.36.0                                                                          |
+| Hybrid Search (RRF)                                                                                               | yes                                    | ✅ v0.37.0                                                                          |
+| Migrations & CLI                                                                                                  | yes                                    | ✅ v0.38.0 (migrations), ✅ v0.39.0 (CLI)                                           |
+| Test fixtures & factories                                                                                         | yes                                    | ✅ v0.25.0 + ✅ v0.40.0                                                             |
+| Auto-reconnect (WebSocket)                                                                                        | yes (its SDK, not configurable)        | ✅ v0.51.0 (`ReconnectPolicy`, `reconnect=`)                                        |
+| `refresh_access_token()`                                                                                          | yes (`SurrealDbError`, `DoesNotExist`) | ✅ v0.51.0 (`SurrealDbAuthenticationError`)                                         |
+| `AuthResult` as `(user, token)`                                                                                   | yes                                    | ✅ v0.51.0                                                                          |
+| Status, events, token operations (`get_status()`, `on()`, `refresh_tokens()`, `revoke_tokens()`, `renew_access=`) | no                                     | ✅ v0.51.0                                                                          |
+| `may_have_run`, `error.tokens`                                                                                    | no                                     | ✅ v0.51.0                                                                          |
+| `reconnect()` and live streams                                                                                    | resubscribed                           | ended (v0.21.0)                                                                     |
+| Raw identity calls on a `get_client()` client, across a reconnect                                                 | replayed by its SDK                    | not kept (stored identity put back, `store=False` lost, configured client replaced) |
+| QueryLogger / profiling                                                                                           | yes                                    | v0.59.0                                                                             |
+| Custom SDK (`surreal_sdk`)                                                                                        | yes                                    | never                                                                               |
+| CBOR protocol internals                                                                                           | yes                                    | never                                                                               |
 
 ### Embedded URLs
 
@@ -1006,6 +1013,17 @@ jitter=True)`: async decorator that re-runs a function on a retryable transactio
 - The SDK 2.0 line `0.40.x` is deprecated (security fixes only):
   `pip install "surreal-orm-lite<0.50"` stays on it. Migration note: `docs/migrating-to-0.50.md`
 
+### Version 0.51.0 — Connection resilience (native reconnect and token renewal)
+
+- A dropped WebSocket reconnects through the official SDK (`ReconnectPolicy`, `reconnect=`): the requests made during
+  the outage wait and run on the same client; a request in flight at the drop raises with `may_have_run=True`
+- After a reconnect the ORM confirms the connection's identity with the server before any request runs
+- Token renewal (`renew_access=`): the configured user renewed by the SDK, the stored session renewed by the ORM with
+  its refresh token when the server refuses it (3.x/4.x), an HTTP request refused with 401 made once more
+- `get_status()`, `on()` (connection events and the `"auth"` event), `refresh_tokens()`, `revoke_tokens()`,
+  `refresh_access_token()`, `AuthResult` unpacking as `(user, token)`; `reconnect()` drains the previous client
+- Guide: `docs/connections.md` section 42
+
 ### Version 0.18.0 — Field aliases, `server_fields` & `merge(refresh=False)`
 
 - `Field(alias="password_hash")` renames the **column**, not the attribute. The alias is
@@ -1237,16 +1255,16 @@ jitter=True)`: async decorator that re-runs a function on a retryable transactio
 
 One release per feature epic of the official SDK 3.0, in this order, before the Beta freeze:
 
-| Version | Theme                                                              | Epic |
-| ------- | ------------------------------------------------------------------ | ---- |
-| v0.51.0 | Connection resilience (native reconnect and token renewal)         | #422 |
-| v0.52.0 | Typed errors and per-statement results                             | #423 |
-| v0.53.0 | Sessions and transaction options                                   | #424 |
-| v0.54.0 | Streaming QuerySet iteration                                       | #425 |
-| v0.55.0 | New field types (sized numbers, calendar kinds, bigdecimal, regex) | #426 |
-| v0.56.0 | Schema evolution on 4.x (named types and record migrations)        | #427 |
-| v0.57.0 | Files and buckets                                                  | #428 |
-| v0.58.0 | Server endpoints (DEFINE API, GraphQL, GQL) and export/import      | #429 |
+| Version    | Theme                                                              | Epic |
+| ---------- | ------------------------------------------------------------------ | ---- |
+| ✅ v0.51.0 | Connection resilience (native reconnect and token renewal)         | #422 |
+| v0.52.0    | Typed errors and per-statement results                             | #423 |
+| v0.53.0    | Sessions and transaction options                                   | #424 |
+| v0.54.0    | Streaming QuerySet iteration                                       | #425 |
+| v0.55.0    | New field types (sized numbers, calendar kinds, bigdecimal, regex) | #426 |
+| v0.56.0    | Schema evolution on 4.x (named types and record migrations)        | #427 |
+| v0.57.0    | Files and buckets                                                  | #428 |
+| v0.58.0    | Server endpoints (DEFINE API, GraphQL, GQL) and export/import      | #429 |
 
 ---
 
@@ -1259,7 +1277,7 @@ One release per feature epic of the official SDK 3.0, in this order, before the 
 - Documented performance benchmarks
 - Complete documentation (docstrings, migration guide, examples)
 - **Public API freeze** — no breaking changes until GA
-- Connection-level retry/reconnect moved to v0.51.0 (#422)
+- ✅ Connection-level retry/reconnect: done in v0.51.0 (#422)
 
 **Completion criteria**: E2E green on the pinned 2.x, 3.x and 4.x lines, coverage ≥ 75 %, full API docs, API-freeze
 changelog published, no regression since v0.58.0.

@@ -39,7 +39,7 @@ from tests._readme_tables import table_rows as _table_rows
 #: The README stays a front page: about 300 lines at most.
 README_MAX_LINES = 300
 #: The last numbered section of the manual.
-LAST_SECTION = 41
+LAST_SECTION = 42
 #: Where ``llms.txt`` and the AI guide's download point: the raw Markdown of a file of ``main``.
 GITHUB_RAW = "https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/"
 #: The guide for AI coding assistants (issue #401) and the llms.txt index at the repository root.
