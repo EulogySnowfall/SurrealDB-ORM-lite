@@ -465,6 +465,11 @@ class SurrealDBConnectionManager:
     __session_lock: threading.Lock = threading.Lock()
     __renewing: Any = None
 
+    #: How long :meth:`reconnect` (and every other replacement of a client: :meth:`invalidate`, an HTTP 401) keeps the
+    #: previous client for the requests still in progress on it before it is closed, in seconds (v0.51.0, the full
+    #: SurrealDB-ORM's name and value).
+    _reconnect_drain_timeout: ClassVar[float] = 30.0
+
     #: The connection ``async with SurrealDBConnectionManager():`` resolved on entry, closed on exit.
     _target: "type[SurrealDBConnectionManager]"
 
@@ -1534,8 +1539,7 @@ class SurrealDBConnectionManager:
             if cls.__clients.get(loop) is not client:
                 return None  # replaced or closed meanwhile: nothing to replay on that the request was made for
             replacement = await cls._connect_for_loop(loop, replacing=client)
-        _cache.retire_client(client)
-        _spawn_retire_when_idle(client, _REPLACED_TEXT)
+        cls._retire_replaced(client, _REPLACED_TEXT)
         stamp = cls._identity_of(replacement)
         return replacement if stamp is not None and stamp.kind == "configured" else None
 
@@ -2989,7 +2993,7 @@ class SurrealDBConnectionManager:
                 raise wrap_auth_error(exc, "invalidate (restoring the configured identity)") from exc
             finally:
                 if previous is not None:
-                    _spawn_retire_when_idle(previous, reason)
+                    _spawn_retire_when_idle(previous, reason, timeout=cls._reconnect_drain_timeout)
         cls._identity_restored()
 
     @classmethod
@@ -4175,11 +4179,79 @@ class SurrealDBConnectionManager:
     @_routed("current")
     async def reconnect(cls) -> Any:
         """
-        Reconnect to the SurrealDB instance.
+        Reconnect to the SurrealDB instance: a new client for this event loop, without a gap.
+
+        On a server URL (v0.51.0) a new client is opened, signed in as the configured user and given the stored
+        session, then published in place of the previous one, so the next call uses it at once. The previous client
+        is closed once idle: when the ORM requests in progress on it and the interactive transactions other tasks
+        opened on it have ended, or after :attr:`_reconnect_drain_timeout` seconds (30), when what still runs is cut
+        (``may_have_run=True``). This call returns after that close; cancelled after the swap, the close carries on
+        in the background. A transaction of the calling task is not waited for, nor are the requests an application
+        makes itself on a client from :meth:`get_client`. As before, the live streams of this connection on this
+        event loop end, and a lost-identity state ends (the next :meth:`get_client` does not raise it).
+
+        When the new client cannot be opened, ``SurrealDbConnectionError`` is raised and the previous client stays in
+        use: nothing changed. :meth:`validate_connection` and the setters' ``reconnect=True`` close the previous client
+        at once instead, as in v0.50.x.
 
         On an embedded URL this closes the engine first (:meth:`close_connection`): a ``mem://``
         database starts empty again, and server clients are left as they are.
         :meth:`validate_connection` checks an embedded connection without discarding it.
+
+        :return: the new client.
+        :raises SurrealDbConnectionError: the new client could not be opened; the previous one is kept.
+        :raises SurrealDbAuthenticationError: the stored session was refused on the new client: it was forgotten, the
+            new client runs as the configured user, and the previous one is closed once idle all the same.
+        """
+        if cls.is_embedded():
+            await cls.close_connection()
+            return await cls.get_client()
+        cls.__prune_dead_loops()
+        require_supported_url(cls.__url)
+        cls.require_connection()
+        # As close_connection() does: the streams end, the configured identity is an explicit choice again.
+        close_all_subscribers(owner=cls._connection_name)
+        cls._identity_restored()
+        await cls._close_embedded()
+        loop = asyncio.get_running_loop()
+        lock = cls.__open_locks.get(loop)
+        if lock is None:
+            lock = cls.__open_locks[loop] = asyncio.Lock()
+        async with lock:
+            previous = cls.__clients.get(loop)
+            try:
+                client = await cls._connect_for_loop(loop, replacing=previous)
+            except SurrealDbConnectionError:
+                raise
+            except BaseException:
+                # A refused stored session: the new client is published at the configured identity.
+                if previous is not None and cls.__clients.get(loop) is not previous:
+                    cls._retire_replaced(previous, _closed_text("reconnect()"))
+                raise
+        if previous is None or previous is client:
+            return client
+        await asyncio.shield(cls._retire_replaced(previous, _closed_text("reconnect()")))
+        return client
+
+    @classmethod
+    @_routed("current")
+    def _retire_replaced(cls, client: Any, reason: str) -> "asyncio.Task[None]":
+        """Stop serving *client*, which a new client replaced on this event loop: its cached results and live queries
+        dropped now, and closed in the background once idle (:func:`_retire_when_idle`, the transactions of the
+        calling task excepted). :return: the task that closes it."""
+        _cache.retire_client(client)
+        for candidate in (client, getattr(client, "_connection", None)):
+            for key in _live_keys(candidate):
+                mark_killed(key)
+        return _spawn_retire_when_idle(client, reason, timeout=cls._reconnect_drain_timeout)
+
+    @classmethod
+    @_routed("current")
+    async def _reconnect_now(cls) -> Any:
+        """:meth:`reconnect` as in v0.50.x: close this event loop's client at once, then open a new one.
+
+        What :meth:`validate_connection` and the setters' ``reconnect=True`` use: a validation must not wait behind
+        another task's transaction, and a client built on superseded settings must not keep serving.
         """
         await cls.close_connection()
         return await cls.get_client()
@@ -4190,7 +4262,8 @@ class SurrealDBConnectionManager:
         """
         Validate the connection to the SurrealDB instance.
 
-        On a server URL the connection is rebuilt (:meth:`reconnect`). On an embedded URL the
+        On a server URL the connection is rebuilt: this event loop's client is closed at once, then a new one opened
+        (:meth:`reconnect` as in v0.50.x, without waiting for the requests in progress). On an embedded URL the
         engine is opened if needed and **kept**: a ``mem://`` database is never discarded here, so
         the ``set_*(..., reconnect=True)`` setters keep it too.
 
@@ -4204,7 +4277,7 @@ class SurrealDBConnectionManager:
             except SurrealDbConnectionError:
                 return False
         try:
-            await cls.reconnect()
+            await cls._reconnect_now()
             return True
         except SurrealDbConnectionError:
             return False
@@ -4633,26 +4706,25 @@ def _spawn_retire(client: Any, reason: str) -> None:
     closing.add_done_callback(_BACKGROUND.discard)
 
 
-#: How long a client the manager replaced is kept for the requests still in progress on it before it is closed, in
-#: seconds (v0.51.0, :func:`_retire_when_idle`).
-_reconnect_drain_timeout: float = 30.0
-
-
-async def _retire_when_idle(client: Any, reason: str, *, caller: asyncio.Task[Any] | None = None) -> None:
+async def _retire_when_idle(
+    client: Any, reason: str, *, caller: asyncio.Task[Any] | None = None, timeout: float | None = None
+) -> None:
     """Retire *client* (``_client.retire``, not retryable, *reason*) once no ORM request is in progress on it and
-    every interactive transaction open on it ended, those of the task *caller* excepted, or after
-    :data:`_reconnect_drain_timeout`: what is still in progress then is cut."""
-    await _client.wait_idle(client, _reconnect_drain_timeout, caller=caller)
+    every interactive transaction open on it ended, those of the task *caller* excepted, or after *timeout* seconds
+    (by default :attr:`SurrealDBConnectionManager._reconnect_drain_timeout`): what is still in progress then is cut."""
+    wait = SurrealDBConnectionManager._reconnect_drain_timeout if timeout is None else timeout
+    await _client.wait_idle(client, wait, caller=caller)
     await _client.retire(client, reason)
 
 
-def _spawn_retire_when_idle(client: Any, reason: str) -> None:
+def _spawn_retire_when_idle(client: Any, reason: str, *, timeout: float | None = None) -> "asyncio.Task[None]":
     """:func:`_retire_when_idle` in the background on the running loop, kept in ``_BACKGROUND`` until done; the
-    transactions of the calling task are not waited for."""
+    transactions of the calling task are not waited for. :return: its task."""
     caller = asyncio.current_task()
-    closing = asyncio.get_running_loop().create_task(_retire_when_idle(client, reason, caller=caller))
+    closing = asyncio.get_running_loop().create_task(_retire_when_idle(client, reason, caller=caller, timeout=timeout))
     _BACKGROUND.add(closing)
     closing.add_done_callback(_BACKGROUND.discard)
+    return closing
 
 
 async def _close_quietly(client: Any) -> None:

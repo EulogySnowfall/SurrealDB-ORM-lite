@@ -2226,7 +2226,7 @@ class TestReplacingUnit:
         assert _client.is_retired(client) and client.closed
 
     async def test_the_previous_client_is_retired_after_the_drain_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(connection_manager, "_reconnect_drain_timeout", 0.05)
+        monkeypatch.setattr(SurrealDBConnectionManager, "_reconnect_drain_timeout", 0.05)
         client, _ = _guarded()
         _client._count(client, 1)
         try:
@@ -2285,7 +2285,7 @@ class TestReplacingUnit:
         assert _client.is_retired(client)
 
     async def test_an_open_transaction_is_cut_after_the_drain_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(connection_manager, "_reconnect_drain_timeout", 0.05)
+        monkeypatch.setattr(SurrealDBConnectionManager, "_reconnect_drain_timeout", 0.05)
         client, _ = _guarded()
         transaction = _FakeTransaction()
 

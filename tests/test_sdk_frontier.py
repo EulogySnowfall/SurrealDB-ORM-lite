@@ -106,6 +106,11 @@ FACTORIES = frozenset(
         "_open_embedded",
         "_connect_for_loop",
         "_replay_then_publish",
+        # v0.51.0: the client an HTTP request refused with 401 is made on once more.
+        "_http_refused",
+        "_renew_refused",
+        # v0.51.0: reconnect() as in v0.50.x, for validate_connection() and the setters.
+        "_reconnect_now",
     }
 )
 #: Connection-manager async contexts that yield an SDK client, alone or first in a tuple.
