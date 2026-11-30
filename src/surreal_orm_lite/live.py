@@ -50,11 +50,10 @@ import contextlib
 import functools
 import inspect
 import logging
-import warnings
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Generic, NoReturn, TypeVar, cast
 from uuid import UUID
 
 from pydantic import ValidationError
@@ -69,7 +68,6 @@ from .exceptions import (
     SurrealDbError,
     SurrealDbNotFoundError,
 )
-from .utils import user_stacklevel
 
 if TYPE_CHECKING:
     from .connection_manager import SurrealDBConnectionManager
@@ -85,6 +83,15 @@ T = TypeVar("T", bound="BaseSurrealModel")
 #: ``new_id``. Sync or async. The full ORM passes ``str`` ids; lite passes the ``UUID`` its
 #: ``live_id`` already is, so ``str(old_id)`` code works with both.
 ReconnectCallback = Callable[[UUID, UUID], Awaitable[None] | None]
+
+#: The ``TypeError`` of ``await qs.live()``, the v0.19.0 form returning the uuid, deprecated since v0.20.0 and removed
+#: before the Beta freeze (#421): it names the replacements.
+AWAIT_LIVE_REMOVED: Final = (
+    "`await QuerySet.live()` returning the live query's uuid was removed (deprecated since v0.20.0): live() returns "
+    "a stream. Use `async with Model.objects().live() as stream:` for typed events (or `watch()` for raw "
+    "envelopes), or `(await Model.objects().live().start()).live_id` for the uuid that "
+    "SurrealDBConnectionManager.subscribe_live() and kill() take."
+)
 
 # Private end-of-stream marker. Identity-compared, so it can never collide with a payload.
 _STREAM_END: Final = object()
@@ -747,13 +754,6 @@ class LiveStream:
         self._iterator = open_stream(self._client, self._live_id, owner=owner, on_lost=on_lost)
         return self
 
-    async def _start_detached(self) -> UUID:
-        """Start the live query for the deprecated ``await qs.live()`` form, on the connection :meth:`start` would
-        use. The uuid is the caller's: no reader is registered and the stream does not keep the connection."""
-        manager = self._resolve_connection()
-        require_websocket(manager.get_connection_string())
-        return await self._starter(await manager.get_client())
-
     async def stop(self) -> None:
         """Kill the subscription and end the iteration. Safe before start and to repeat.
 
@@ -1152,15 +1152,11 @@ class LiveModelStream(Generic[T]):
     to the iterating code but not signalled. Leaving the block normally waits up to :attr:`signal_drain_timeout` seconds for the
     pending handlers to finish; leaving it on an exception cancels them.
 
-    **Deprecated v0.19.0 form:** ``await qs.live()`` still starts a live query and returns its
-    uuid, for :meth:`SurrealDBConnectionManager.subscribe_live`. That subscription belongs to the
-    caller, not to this object. It starts on the connection :meth:`start` would use (v0.29.0: the
-    model's); no stream registered its uuid, so ``subscribe_live()``/``kill()`` of it act on the
-    current connection — inside ``using()`` of that name for a model routed elsewhere. The object
-    also behaves as a coroutine for that path, so
-    ``asyncio.create_task(qs.live())`` and ``asyncio.run(qs.live())`` keep working. Like a
-    coroutine it can be awaited once, and an awaited stream cannot also be started (nor the
-    reverse): the two would be separate subscriptions, and only one would be killed.
+    **``await qs.live()`` was removed (#421).** The v0.19.0 form returning the live query's uuid, deprecated since
+    v0.20.0, raises ``TypeError`` naming its replacements: ``async with qs.live() as stream:``, or
+    ``(await qs.live().start()).live_id`` for the uuid, which :meth:`SurrealDBConnectionManager.subscribe_live` and
+    :meth:`SurrealDBConnectionManager.kill` take. The refusal opens nothing, and the stream can still be started. The
+    object is no longer a coroutine either: ``asyncio.create_task(qs.live())`` raises the event loop's ``TypeError``.
     """
 
     #: Seconds a normal exit waits for pending ``post_live_change`` handlers before cancelling.
@@ -1187,8 +1183,6 @@ class LiveModelStream(Generic[T]):
             table, starter, auto_resubscribe=auto_resubscribe, on_reconnect=on_reconnect, connection=connection
         )
         self._stream._policy = self
-        self._started = False
-        self._uuid_start: Coroutine[Any, Any, UUID] | None = None
         self._warned_invalid = False
         self._signal_queue: asyncio.Queue[ModelChangeEvent[T] | None] | None = None
         self._signal_worker: asyncio.Task[None] | None = None
@@ -1209,16 +1203,7 @@ class LiveModelStream(Generic[T]):
         return self._stream.is_active
 
     async def start(self) -> LiveModelStream[T]:
-        """Open the subscription. Calling it on a running stream is a no-op.
-
-        :raises SurrealDbError: if this object was already awaited for a uuid.
-        """
-        if self._uuid_start is not None:
-            raise SurrealDbError(
-                "This live() stream was awaited for its uuid (the deprecated v0.19.0 form), which "
-                "started a separate subscription it does not own. Call live() again for a stream."
-            )
-        self._started = True
+        """Open the subscription. Calling it on a running stream is a no-op."""
         await self._stream.start()
         return self
 
@@ -1272,40 +1257,14 @@ class LiveModelStream(Generic[T]):
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         await self._stop(cancel_handlers=exc_type is not None)
 
-    # -- deprecated v0.19.0 form: ``await qs.live()`` → uuid ---------------------------------
+    # -- the removed v0.19.0 form: ``await qs.live()`` → uuid (#421) ----------------------------
 
-    def _uuid_coroutine(self) -> Coroutine[Any, Any, UUID]:
-        if self._uuid_start is None:
-            if self._started:
-                raise SurrealDbError(
-                    "This live() stream is already started; await it only for the deprecated "
-                    "uuid form, on a fresh `qs.live()`. Use `stream.live_id` instead."
-                )
-            warnings.warn(
-                "`await QuerySet.live()` returning the live query's uuid is deprecated since "
-                "v0.20.0; use `async with Model.objects().live() as stream:` for typed events, "
-                "or `watch()` for raw envelopes.",
-                DeprecationWarning,
-                stacklevel=user_stacklevel(),
-            )
-            self._uuid_start = self._stream._start_detached()
-        return self._uuid_start
+    if not TYPE_CHECKING:
+        # Defined at run time only, so that a type checker reports ``await qs.live()`` as the error it now is.
 
-    def __await__(self) -> Generator[Any, None, UUID]:
-        return self._uuid_coroutine().__await__()
-
-    def send(self, value: Any) -> Any:
-        """Coroutine protocol, so ``asyncio.create_task(qs.live())`` keeps working (deprecated)."""
-        return self._uuid_coroutine().send(value)
-
-    def throw(self, *args: Any) -> Any:
-        """Coroutine protocol (see :meth:`send`)."""
-        return self._uuid_coroutine().throw(*args)
-
-    def close(self) -> None:
-        """Coroutine protocol (see :meth:`send`). Never touches a started stream."""
-        if self._uuid_start is not None:
-            self._uuid_start.close()
+        def __await__(self) -> NoReturn:
+            """Refuse ``await qs.live()``, removed (#421), naming its replacements; nothing is opened."""
+            raise TypeError(AWAIT_LIVE_REMOVED)
 
     # -- post_live_change ------------------------------------------------------------------
 
