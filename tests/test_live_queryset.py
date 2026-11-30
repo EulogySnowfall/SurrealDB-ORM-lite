@@ -426,8 +426,9 @@ class TestTypedLiveE2E:
 
     @pytest.mark.asyncio
     async def test_the_uuid_of_a_filtered_stream_is_its_live_id(self) -> None:
-        """The replacement of the removed ``await qs.live()`` (#421): ``(await qs.live().start()).live_id``, which
-        ``subscribe_live()`` can fan out — the filter is applied by the server."""
+        """The replacement of the removed ``await qs.live()`` (#421): ``stream = await qs.live().start()``, read
+        itself; ``stream.live_id`` fans it out to an additional ``subscribe_live()`` reader — the filter is applied
+        by the server, and both readers receive the event."""
         async with orm_client(TABLE) as client:
             await _define(client)
             stream = await Ticket.objects().filter(status="w").live().start()
@@ -437,9 +438,12 @@ class TestTypedLiveE2E:
             try:
                 await client.query(f"CREATE {TABLE}:n SET status = 'x';", {})
                 await client.query(f"CREATE {TABLE}:w SET status = 'w';", {})
+                [event] = await _take(stream, 1)
                 [envelope] = await _take(raw, 1)
+                assert event.instance.id == "w"
                 assert str(envelope["record"].id) == "w"
             finally:
+                await raw.aclose()
                 await stream.stop()
 
     def test_reconnect_kwargs_are_accepted_since_v0_21(self) -> None:
@@ -519,11 +523,15 @@ class TestAwaitLiveRemoved:
         assert "await QuerySet.live()" in message
         assert "removed" in message
         assert "async with Model.objects().live() as stream:" in message
-        assert "(await Model.objects().live().start()).live_id" in message
+        assert "stream = await Model.objects().live().start()" in message
+        # The started stream is the reader; its uuid only kills it or adds readers alongside it (#421 review).
+        assert "then read `stream`" in message
+        assert "alongside `stream`, never instead of reading it" in message
+        assert "(await Model.objects().live().start()).live_id" not in message
 
     @pytest.mark.asyncio
     async def test_a_filtered_live_raises_the_same(self) -> None:
-        with pytest.raises(TypeError, match=r"live\(\)\.start\(\)"):
+        with pytest.raises(TypeError, match=r"stream = await Model\.objects\(\)\.live\(\)\.start\(\)"):
             await Ticket.objects().filter(status="w").live(diff=True)
 
 

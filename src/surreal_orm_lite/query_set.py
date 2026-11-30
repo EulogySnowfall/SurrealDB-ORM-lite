@@ -3670,7 +3670,8 @@ class QuerySet:
         with every write. Read them with ``similar_to()`` and watch them by id.
 
         ``await qs.live()`` — the v0.19.0 form returning the uuid, deprecated since v0.20.0 — was removed (#421): it
-        raises ``TypeError`` naming its replacement, ``(await qs.live().start()).live_id``.
+        raises ``TypeError`` naming its replacement, ``stream = await qs.live().start()`` (or ``async with``): read
+        ``stream`` itself, and keep ``stream.live_id`` for ``kill()`` or for additional ``subscribe_live()`` readers.
 
         **Dropped connections (v0.21.0).** With ``auto_resubscribe=True`` (the default, as in the
         full ORM) a stream whose WebSocket drops resubscribes on a new connection, with backoff,

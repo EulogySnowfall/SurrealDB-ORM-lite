@@ -245,8 +245,9 @@ opening a second reader on its uuid and leaving the stream's own buffer to grow.
 
 `await User.objects().live()`, the v0.19.0 way to get the uuid, deprecated since v0.20.0, was
 removed: it raises `TypeError` naming the replacements, `async with … .live() as stream:` or
-`(await User.objects().live().start()).live_id`, and opens nothing (the same stream can still be
-started). A type checker reports it too. `live()` is no longer a coroutine either:
+`stream = await User.objects().live().start()`, and opens nothing (the same stream can still be
+started). Read that `stream`; `stream.live_id` is for `kill()` or for additional `subscribe_live()`
+readers alongside it, never a way to read the live query instead of the stream. A type checker reports it too. `live()` is no longer a coroutine either:
 `asyncio.create_task(qs.live())` and `asyncio.run(qs.live())` raise the event loop's `TypeError`.
 
 `subscribe_live()` is **not** a coroutine: call it without `await`. Buffering starts the moment

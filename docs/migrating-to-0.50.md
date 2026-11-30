@@ -169,8 +169,10 @@ replacement, where it used to work with a `DeprecationWarning`; the behaviour is
   `model_config = SurrealConfigDict(table_name="…")`.
 - `await qs.live()` returning the live query's uuid (deprecated since v0.20.0): it raises `TypeError` and opens
   nothing, and `live()` is no longer a coroutine (`asyncio.create_task(qs.live())` raises too). Use
-  `async with qs.live() as stream:`, or `(await qs.live().start()).live_id` for the uuid that `subscribe_live()` and
-  `kill()` take.
+  `async with qs.live() as stream:` or `stream = await qs.live().start()`, and read `stream` itself: a started stream
+  buffers every notification until it is read. `stream.live_id` is the uuid for `kill()`, or for additional
+  `subscribe_live()` readers alongside `stream`. Code that took the uuid only to pass it to `subscribe_live()` reads
+  `stream` instead: a second reader next to an unread stream leaves that stream's buffer growing until `kill()`.
 - The `"$$"` filter escape (deprecated since v0.28.1): a filter value starting with `$$` raises `ValueError` before
   any request. A string filter value is data, so write `"$$admin"` as `"$admin"`; to compare with a string that does
   start with `$$`, bind it with `Var("v")` and `variables(v=…)`.
@@ -211,7 +213,7 @@ except ValueError as exc:
 try:
     await Handle.objects().live()
 except TypeError as exc:
-    print(type(exc).__name__, ".live().start()).live_id" in str(exc))
+    print(type(exc).__name__, "await Model.objects().live().start()" in str(exc))
 # TypeError True
 ```
 

@@ -88,9 +88,11 @@ ReconnectCallback = Callable[[UUID, UUID], Awaitable[None] | None]
 #: before the Beta freeze (#421): it names the replacements.
 AWAIT_LIVE_REMOVED: Final = (
     "`await QuerySet.live()` returning the live query's uuid was removed (deprecated since v0.20.0): live() returns "
-    "a stream. Use `async with Model.objects().live() as stream:` for typed events (or `watch()` for raw "
-    "envelopes), or `(await Model.objects().live().start()).live_id` for the uuid that "
-    "SurrealDBConnectionManager.subscribe_live() and kill() take."
+    "a stream, and that stream is the reader. Use `async with Model.objects().live() as stream:` or "
+    "`stream = await Model.objects().live().start()`, then read `stream` (`watch()` gives raw envelopes): a started "
+    "stream buffers every notification until it is read. `stream.live_id` is the uuid for "
+    "SurrealDBConnectionManager.kill(), or for additional subscribe_live() readers alongside `stream`, never "
+    "instead of reading it."
 )
 
 # Private end-of-stream marker. Identity-compared, so it can never collide with a payload.
@@ -1153,10 +1155,12 @@ class LiveModelStream(Generic[T]):
     pending handlers to finish; leaving it on an exception cancels them.
 
     **``await qs.live()`` was removed (#421).** The v0.19.0 form returning the live query's uuid, deprecated since
-    v0.20.0, raises ``TypeError`` naming its replacements: ``async with qs.live() as stream:``, or
-    ``(await qs.live().start()).live_id`` for the uuid, which :meth:`SurrealDBConnectionManager.subscribe_live` and
-    :meth:`SurrealDBConnectionManager.kill` take. The refusal opens nothing, and the stream can still be started. The
-    object is no longer a coroutine either: ``asyncio.create_task(qs.live())`` raises the event loop's ``TypeError``.
+    v0.20.0, raises ``TypeError`` naming its replacements: ``async with qs.live() as stream:`` or
+    ``stream = await qs.live().start()``, then read ``stream`` itself, which buffers every notification until it is
+    read. ``stream.live_id`` is for :meth:`SurrealDBConnectionManager.kill`, or for additional
+    :meth:`SurrealDBConnectionManager.subscribe_live` readers alongside ``stream``, never instead of reading it. The
+    refusal opens nothing, and the stream can still be started. The object is no longer a coroutine either:
+    ``asyncio.create_task(qs.live())`` raises the event loop's ``TypeError``.
     """
 
     #: Seconds a normal exit waits for pending ``post_live_change`` handlers before cancelling.
