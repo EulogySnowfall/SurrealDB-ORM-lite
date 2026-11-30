@@ -4241,7 +4241,8 @@ class SurrealDBConnectionManager:
         opened on it have ended, or after :attr:`_reconnect_drain_timeout` seconds (30), when what still runs is cut
         (``may_have_run=True``). This call returns after that close; cancelled after the swap, the close carries on
         in the background. A transaction of the calling task is not waited for, nor are the requests an application
-        makes itself on a client from :meth:`get_client`. As before, the live streams of this connection on this
+        makes itself on a client from :meth:`get_client`. To bound this call from inside a transaction, use
+        ``asyncio.timeout()``: on Python 3.11 ``asyncio.wait_for()`` runs it in a task of its own. As before, the live streams of this connection on this
         event loop end, and a lost-identity state ends (the next :meth:`get_client` does not raise it).
 
         When the new client cannot be opened, ``SurrealDbConnectionError`` is raised and the previous client stays in

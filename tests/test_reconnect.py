@@ -1606,7 +1606,9 @@ class TestGaplessReconnectE2E:
                 async with manager.transaction() as tx:
                     await tx.add(f"CREATE {TABLE}:mine SET name = 'lost';")
                     started = loop.time()
-                    await asyncio.wait_for(manager.reconnect(), 5)
+                    # asyncio.timeout() keeps the call in this task (Python 3.11's wait_for() does not).
+                    async with asyncio.timeout(5):
+                        await manager.reconnect()
                     assert loop.time() - started < 2
             client = await manager.get_client()
             assert await _client.query(client, f"SELECT VALUE name FROM {TABLE}:mine;") == []

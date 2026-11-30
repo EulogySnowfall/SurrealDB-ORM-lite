@@ -512,7 +512,9 @@ previous one once the ORM requests in progress on it and the interactive transac
 ended, or after `SurrealDBConnectionManager._reconnect_drain_timeout` seconds (30): what still runs then is cut
 (`may_have_run=True`). It returns after that close. If the new client cannot be opened, it raises
 `SurrealDbConnectionError` and the previous client stays in use. Live streams end and a lost-identity state ends, as
-before. Requests made directly on a `get_client()` client are not waited for. `validate_connection()` and the
+before. Requests made directly on a `get_client()` client are not waited for. A transaction of the calling task is not
+waited for either: to bound the call from inside one, use `async with asyncio.timeout(...)`, since on Python 3.11
+`asyncio.wait_for()` runs it in a task of its own, which then waits for the transaction. `validate_connection()` and the
 setters' `reconnect=True` close the previous client at once, as in v0.50.x.
 
 ### `reconnect=False`
