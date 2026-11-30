@@ -139,7 +139,7 @@ def _misfit_details(exc: Exception, model: Any) -> str:
     return type(exc).__name__
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class AuthResult(Generic[_M]):
     """A model instance together with the tokens the server issued for it.
 
@@ -170,8 +170,22 @@ class AuthResult(Generic[_M]):
     **in clear**: do not log them.
     """
 
+    # Declared here rather than with ``slots=True``: on Python 3.11 the frozen ``__setattr__`` of a
+    # ``slots=True`` dataclass raises ``TypeError`` instead of ``AttributeError`` for the properties.
+    # ``__getstate__``/``__setstate__`` keep copy and pickle working, as ``slots=True`` does.
+    __slots__ = ("user", "tokens")
+
     user: _M
     tokens: AuthTokens
+
+    def __getstate__(self) -> tuple[Any, AuthTokens]:
+        """The field values, for copy and pickle."""
+        return (self.user, self.tokens)
+
+    def __setstate__(self, state: tuple[Any, AuthTokens]) -> None:
+        """Restore the field values of :meth:`__getstate__` on a frozen instance."""
+        object.__setattr__(self, "user", state[0])
+        object.__setattr__(self, "tokens", state[1])
 
     @property
     def token(self) -> str:

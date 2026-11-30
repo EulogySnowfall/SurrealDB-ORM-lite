@@ -1,10 +1,12 @@
 """Model-level authentication — AuthenticatedUserMixin (v0.17.0)."""
 
 import contextlib
+import copy
 import dataclasses
 import inspect
 import logging
 import os
+import pickle
 import traceback
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -776,6 +778,16 @@ class TestAuthResultTupleCompat:
             result.token = "other"  # type: ignore[misc]
         with pytest.raises(AttributeError):
             result.refresh_token = "other"  # type: ignore[misc]
+
+    def test_it_stays_frozen_slotted_copyable_and_picklable(self) -> None:
+        result: AuthResult[Any] = AuthResult(user="a-user", tokens=AuthTokens(access="the-access-jwt", refresh=None))
+        assert not hasattr(result, "__dict__")
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.user = "other"  # type: ignore[misc]
+        assert copy.copy(result) == result
+        assert copy.deepcopy(result) == result
+        # Round trip of a value built by this test, never of outside data.
+        assert pickle.loads(pickle.dumps(result)) == result  # noqa: S301
 
     def test_it_unpacks_as_user_then_access_token(self) -> None:
         result = self._result()
