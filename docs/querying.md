@@ -207,9 +207,12 @@ queries. `Var(...)` is the only way to reference a query variable, whose value `
 gives.
 
 Until v0.28.1 a value starting with `$` was read as a variable reference (deprecated since
-v0.14.3), and `"$$admin"` was how to write the string `"$admin"`. That escape keeps its meaning,
-deprecated: a filter value starting with `$$` loses one `$` (`"$$admin"` finds `"$admin"`: write
-`"$admin"`), with a `DeprecationWarning`; an item of an `in` list never had the escape.
+v0.14.3), and `"$$admin"` was how to write the string `"$admin"`. That escape, deprecated in
+v0.28.1, was removed: a filter value starting with `$$` raises `ValueError` before any request
+(it used to lose one `$`), in `filter()`, `Q`, subqueries, live queries and the criteria of
+`get_or_create()`/`update_or_create()`; write `"$admin"`. To compare with a string that does start
+with `$$`, bind it: `filter(name=Var("v")).variables(v="$$admin")`. An item of an `in` list never
+had the escape: it is data.
 
 A call written for the old reading, such as `filter(age__lte="$max_age").variables(max_age=25)`,
 now compares `age` with the string `"$max_age"`: a number sorts below a string, so `lt` and `lte`

@@ -243,20 +243,11 @@ class TestCompile:
     def test_a_dollar_like_pattern_is_literal(self) -> None:
         assert build_filter_condition("name", "like", "$x%", 0)[1] == {"_f0": "(?s)^\\$x.*$"}
 
-    @pytest.mark.parametrize(
-        ("lookup", "bound"),
-        [
-            ("startswith", "$x"),
-            ("endswith", "$x"),
-            ("match", "$x"),
-            ("regex", "$x"),
-            ("like", "(?s)^\\$x$"),
-            ("ilike", "(?is)^\\$x$"),
-        ],
-    )
-    def test_the_dollar_escape_is_unescaped_first(self, lookup: str, bound: str) -> None:
-        with pytest.warns(DeprecationWarning):
-            assert build_filter_condition("name", lookup, "$$x", 0)[1] == {"_f0": bound}
+    @pytest.mark.parametrize("lookup", TEXT_LOOKUPS)
+    def test_the_removed_dollar_escape_is_refused(self, lookup: str) -> None:
+        """``"$$x"`` was ``"$x"`` until #421: refused now, whatever the text lookup."""
+        with pytest.raises(ValueError, match="'\\$\\$' escape was removed"):
+            build_filter_condition("name", lookup, "$$x", 0)
 
     @pytest.mark.parametrize("lookup", TEXT_LOOKUPS)
     def test_a_dollar_string_naming_a_variable_warns(self, lookup: str) -> None:
@@ -395,10 +386,10 @@ class TestTextLookupsE2E:
             assert _keys(await TlItem.objects().filter(id__in=inner).exec()) == {"alice", "newline"}
             assert _keys(await TlItem.objects().filter(~Q(id__in=Subquery(inner))).exec()) == ALL - {"alice", "newline"}
 
-    async def test_the_dollar_escape(self, kind: str) -> None:
+    async def test_a_dollar_pattern(self, kind: str) -> None:
+        """What the removed ``"$$adm%"`` escape found (#421): ``"$adm%"`` is data."""
         async with text_db(kind):
-            with pytest.warns(DeprecationWarning):
-                assert _keys(await TlItem.objects().filter(name__like="$$adm%").exec()) == {"dollar"}
+            assert _keys(await TlItem.objects().filter(name__like="$adm%").exec()) == {"dollar"}
 
 
 # ==================== a dotted path through an array: mem:// and the server ====================
