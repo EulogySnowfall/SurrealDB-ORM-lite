@@ -888,8 +888,9 @@ class TestTypedLookupsDocs:
     def test_fields_guide_section(self) -> None:
         part = " ".join(doc_part("### Strings in keyword writes").split())
         for text in (
-            'await sub.merge(renews_on="2026-03-01", trial="P14D", price="12.5")',
+            'await pro.merge(renews_on="2026-05-01", trial="P14D", price="12.5")',
             "ValueError: merge(): the value '1h30m' given for 'trial' is not a valid timedelta",
+            'pro.merge(trial="1h30m") raises, before sending anything',
             "validated as that type before anything is sent",
             "with and without `server_values=`, `refresh=False` and `tx=`",
             "`bulk_update()` and `update_or_create(defaults=...)`",
