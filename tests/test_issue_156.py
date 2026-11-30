@@ -61,18 +61,16 @@ class TestDollarStrings:
         assert variables == {"_f0": "$admin"}
         assert counter == 1
 
-    def test_double_dollar_escapes_to_a_literal(self) -> None:
-        """The v0.14.3 escape keeps its meaning, deprecated (v0.28.1); the warning never quotes the value."""
-        with pytest.deprecated_call() as caught:
-            sql, variables, counter = build_filter_condition("name", "exact", "$$admin", 0)
-            build_filter_condition("name", "exact", "$$root", 0)
-        assert sql == "name = $_f0"
-        assert variables == {"_f0": "$admin"}
-        assert counter == 1
-        assert [str(warning.message) for warning in caught] == [
-            "A filter value starting with '$$' is read with one '$' less: the '$$' escape is deprecated. A string "
-            "filter value is always data, so write it with one '$' less; Var('name') references a query variable."
-        ] * 2
+    def test_double_dollar_is_refused(self) -> None:
+        """The v0.14.3 escape, deprecated in v0.28.1, was removed (#421); the error never quotes the value."""
+        messages = []
+        for value in ("$$admin", "$$root"):
+            with pytest.raises(ValueError) as raised:
+                build_filter_condition("name", "exact", value, 0)
+            messages.append(str(raised.value))
+        assert messages[0] == messages[1]
+        assert "admin" not in messages[0] and "root" not in messages[0]
+        assert "write it with one '$' less" in messages[0]
 
     def test_var_compiles_to_a_reference(self) -> None:
         sql, variables, counter = build_filter_condition("age", "gte", Var("min_age"), 0)
@@ -309,9 +307,8 @@ class TestIssue156E2E:
 
         found = await Issue156Model.objects().filter(name="$admin").exec()
         assert [row.name for row in found] == ["$admin"]
-        with pytest.deprecated_call():
-            found = await Issue156Model.objects().filter(name="$$admin").exec()
-        assert [row.name for row in found] == ["$admin"]
+        with pytest.raises(ValueError, match="escape was removed"):
+            await Issue156Model.objects().filter(name="$$admin").exec()
 
     # ---- #3 raw SQL reaches the server verbatim ----
 
@@ -485,13 +482,13 @@ class TestRecordIdQuoting:
 class TestWarningsReachUserCode:
     """A fixed stacklevel pointed inside the ORM, so Python's default filters hid the warning."""
 
-    def test_deprecation_warning_points_at_the_caller(self) -> None:
+    def test_user_warning_points_at_the_caller(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            Issue156Model.objects().filter(name="$$admin")._build_where()
-        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-        assert deprecations, [str(w.message) for w in caught]
-        assert deprecations[0].filename == __file__
+            Issue156Model.objects().filter(name="$admin").variables(admin=1)._compile_query()
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert user_warnings, [str(w.message) for w in caught]
+        assert user_warnings[0].filename == __file__
 
 
 class TestSplitStatementsComments:
@@ -507,9 +504,9 @@ class TestSplitStatementsComments:
 class TestCriteriaPayloadInterpretation:
     """``_criteria_payload`` must read values the same way the WHERE builder does."""
 
-    def test_double_dollar_is_unescaped_in_the_write_payload(self) -> None:
-        payload = surreal_orm_lite.QuerySet(Issue156Model)._criteria_payload({"name": "$$admin"})
-        assert payload == {"name": "$admin"}
+    def test_double_dollar_is_refused_in_the_write_payload(self) -> None:
+        with pytest.raises(ValueError, match="escape was removed"):
+            surreal_orm_lite.QuerySet(Issue156Model)._criteria_payload({"name": "$$admin"})
 
     def test_variable_reference_cannot_be_written(self) -> None:
         """Without ``variables(admin=...)`` the value of ``$admin`` is only known to the database (issue #252)."""
@@ -526,22 +523,17 @@ class TestCriteriaPayloadInterpretation:
 
 
 class TestDollarEscapeRoundTripE2E:
-    async def test_get_or_create_converges_on_an_escaped_literal(self) -> None:
+    async def test_get_or_create_converges_on_a_dollar_literal(self) -> None:
+        """``"$admin"`` is data (v0.28.1): the round trip the removed ``"$$admin"`` escape gave (#421)."""
         client = await surreal_orm_lite.SurrealDBConnectionManager.get_client()
         with contextlib.suppress(Exception):
             await client.query("REMOVE TABLE Issue156Model;")
 
         # `id` stays out of the criteria: it is a RecordID on the row, so an equality
         # lookup on the plain string would never match — unrelated to the escape itself.
-        with pytest.deprecated_call():
-            first, created_first = await Issue156Model.objects().get_or_create(
-                defaults={"id": "dollar", "age": 1}, name="$$admin"
-            )
-        with pytest.deprecated_call():
-            second, created_second = await Issue156Model.objects().get_or_create(
-                defaults={"id": "dollar", "age": 1}, name="$$admin"
-            )
+        first, created_first = await Issue156Model.objects().get_or_create(defaults={"id": "dollar", "age": 1}, name="$admin")
+        second, created_second = await Issue156Model.objects().get_or_create(defaults={"id": "dollar", "age": 1}, name="$admin")
         assert created_first is True
-        assert created_second is False, "the escaped literal must round-trip, not duplicate"
+        assert created_second is False, "the literal must round-trip, not duplicate"
         assert first.name == "$admin"
         assert len(await Issue156Model.objects().all()) == 1

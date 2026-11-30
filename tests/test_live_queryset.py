@@ -7,6 +7,7 @@ tests below fail on 2.x the moment inlining regresses. Streams are always read t
 """
 
 import asyncio
+import warnings
 from typing import Any
 
 import pytest
@@ -424,20 +425,26 @@ class TestTypedLiveE2E:
         assert (a.instance.id, b.instance.id) == ("x", "y")
 
     @pytest.mark.asyncio
-    async def test_await_form_still_returns_a_uuid_and_warns(self) -> None:
+    async def test_the_uuid_of_a_filtered_stream_is_its_live_id(self) -> None:
+        """The replacement of the removed ``await qs.live()`` (#421): ``stream = await qs.live().start()``, read
+        itself; ``stream.live_id`` fans it out to an additional ``subscribe_live()`` reader — the filter is applied
+        by the server, and both readers receive the event."""
         async with orm_client(TABLE) as client:
             await _define(client)
-            with pytest.warns(DeprecationWarning, match=r"async with"):
-                live_id = await Ticket.objects().filter(status="w").live()
+            stream = await Ticket.objects().filter(status="w").live().start()
+            live_id = stream.live_id
             assert isinstance(live_id, UUID)
             raw = SurrealDBConnectionManager.subscribe_live(live_id)
             try:
                 await client.query(f"CREATE {TABLE}:n SET status = 'x';", {})
                 await client.query(f"CREATE {TABLE}:w SET status = 'w';", {})
+                [event] = await _take(stream, 1)
                 [envelope] = await _take(raw, 1)
+                assert event.instance.id == "w"
                 assert str(envelope["record"].id) == "w"
             finally:
-                await SurrealDBConnectionManager.kill(live_id)
+                await raw.aclose()
+                await stream.stop()
 
     def test_reconnect_kwargs_are_accepted_since_v0_21(self) -> None:
         """v0.20.0 refused them with TypeError; v0.21.0 implements them (tests/test_reconnect.py)."""
@@ -501,6 +508,31 @@ class TestPostLiveChangeE2E:
 
     def test_no_task_without_handlers(self) -> None:
         assert not post_live_change.has_handlers(Ticket)
+
+
+class TestAwaitLiveRemoved:
+    """``await qs.live()`` returning the uuid, deprecated since v0.20.0, was removed before the Beta freeze (#421)."""
+
+    @pytest.mark.asyncio
+    async def test_awaiting_live_raises_naming_the_replacement(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # no DeprecationWarning any more: an error, before any request
+            with pytest.raises(TypeError) as excinfo:
+                await Ticket.objects().live()
+        message = str(excinfo.value)
+        assert "await QuerySet.live()" in message
+        assert "removed" in message
+        assert "async with Model.objects().live() as stream:" in message
+        assert "stream = await Model.objects().live().start()" in message
+        # The started stream is the reader; its uuid only kills it or adds readers alongside it (#421 review).
+        assert "then read `stream`" in message
+        assert "alongside `stream`, never instead of reading it" in message
+        assert "(await Model.objects().live().start()).live_id" not in message
+
+    @pytest.mark.asyncio
+    async def test_a_filtered_live_raises_the_same(self) -> None:
+        with pytest.raises(TypeError, match=r"stream = await Model\.objects\(\)\.live\(\)\.start\(\)"):
+            await Ticket.objects().filter(status="w").live(diff=True)
 
 
 class TestExportsV020:
@@ -714,40 +746,36 @@ class TestReviewFixesStreamE2E:
         assert "post_live_change" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_live_is_a_coroutine_again_for_create_task(self) -> None:
-        """Review #6: v0.19.0 code passing ``qs.live()`` to create_task/run keeps working."""
-        async with orm_client(TABLE) as client:
-            await _define(client)
-            assert isinstance(Ticket.objects().live(), collections.abc.Coroutine)
-            with pytest.warns(DeprecationWarning, match="async with"):
-                live_id = await asyncio.create_task(Ticket.objects().live())
-            assert isinstance(live_id, UUID)
-            await SurrealDBConnectionManager.kill(live_id)
+    async def test_live_is_no_longer_a_coroutine(self) -> None:
+        """The v0.19.0 coroutine protocol was removed with ``await qs.live()`` (#421): ``create_task`` refuses it."""
+        stream = Ticket.objects().live()
+        assert not isinstance(stream, collections.abc.Coroutine)
+        with pytest.raises(TypeError):
+            asyncio.create_task(stream)  # type: ignore[arg-type]
+        assert stream.is_active is False
 
     @pytest.mark.asyncio
-    async def test_an_awaited_stream_refuses_to_start(self) -> None:
-        """Review #7: ``uid = await s`` then ``async with s`` used to open two live queries and
-        kill only one."""
+    async def test_a_refused_await_leaves_the_stream_usable(self) -> None:
+        """The refusal opens nothing: the same stream then starts and streams as usual."""
         async with orm_client(TABLE) as client:
             await _define(client)
             stream = Ticket.objects().live()
-            with pytest.warns(DeprecationWarning):
-                live_id = await stream
-            try:
-                with pytest.raises(SurrealDbError, match="awaited"):
-                    await stream.start()
-                with pytest.raises(RuntimeError):
-                    await stream
-            finally:
-                await SurrealDBConnectionManager.kill(live_id)
+            with pytest.raises(TypeError, match="removed"):
+                await stream
+            assert stream.live_id is None and not stream.is_active
+            async with stream:
+                await client.query(f"CREATE {TABLE}:t SET age = 1;", {})
+                [event] = await _take(stream, 1)
+            assert event.action == LiveAction.CREATE
 
     @pytest.mark.asyncio
     async def test_a_started_stream_refuses_to_be_awaited(self) -> None:
         async with orm_client(TABLE) as client:
             await _define(client)
             async with Ticket.objects().live() as stream:
-                with pytest.raises(SurrealDbError, match="already started"):
+                with pytest.raises(TypeError, match="removed"):
                     await stream
+                assert stream.is_active
 
     @pytest.mark.asyncio
     async def test_http_is_refused_before_any_client_is_opened(self) -> None:

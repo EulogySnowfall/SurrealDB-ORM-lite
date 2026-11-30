@@ -247,7 +247,7 @@ class SubqueryCompiler:
         top_level: send the ``LET`` s as statements of their own, before the statement (v0.50.0, :meth:`wrap`): set for
             a statement with ``hnsw_let`` on SurrealDB 4.x and later, the embedded engine of SDK 3.0 included, where an
             HNSW search next to the ids of a ``LET`` of a block answers no record.
-        warn: emit the warnings of the statement's filter values (the ``"$$"`` escape, a string naming a variable):
+        warn: emit the warnings of the statement's filter values (a string naming a variable):
             ``False`` when the statement is compiled again for a read that compiled it once (a ``cache()`` miss, a
             re-send for a missing subquery table), so each read warns once (v0.28.1).
         variable_like: the names of the scalar ``str`` filter values that are ``$`` and a variable name

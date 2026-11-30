@@ -14,6 +14,7 @@ terminates would otherwise hang the whole suite instead of failing one test.
 import asyncio
 from enum import StrEnum
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -21,10 +22,6 @@ from surreal_orm_lite import BaseSurrealModel, SurrealDBConnectionManager, _clie
 from surreal_orm_lite.enum import LiveAction
 from surreal_orm_lite.exceptions import SurrealDbError, SurrealDbNotFoundError
 from tests.conftest import orm_client
-
-# v0.20.0 deprecated `await qs.live()` in favour of `async with qs.live()`; these v0.19.0 tests
-# keep exercising the awaitable form on purpose, as the compatibility contract.
-pytestmark = pytest.mark.filterwarnings(r"ignore:`await QuerySet\.live\(\)`:DeprecationWarning")
 
 
 class _FakeClient:
@@ -335,6 +332,16 @@ async def _define_table(client: Any, table: str = TABLE) -> None:
     await client.query(f"DEFINE TABLE {table} SCHEMALESS;", {})
 
 
+async def _live_uuid() -> UUID:
+    """Start a live query on ``Watched`` that no stream reads, and return its uuid.
+
+    What ``await Watched.objects().live()`` gave until it was removed (#421): the queryset's ``LIVE SELECT`` sent on
+    the current connection, so the ``subscribe_live()`` readers a test opens are the only ones on that uuid.
+    """
+    client = await SurrealDBConnectionManager.get_client()
+    return await Watched.objects()._live_starter(False)(client)
+
+
 async def _collect(stream: Any, count: int, timeout: float = 10.0) -> list[dict[str, Any]]:
     """Read ``count`` envelopes, failing the test rather than hanging if they never arrive."""
 
@@ -365,7 +372,7 @@ class TestSubscribeLiveE2E:
     async def test_reports_create_update_and_delete(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
             try:
                 await _churn(client)
@@ -387,7 +394,7 @@ class TestSubscribeLiveE2E:
         """A write between subscribe_live() and the first iteration must not be lost."""
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
             try:
                 await client.query(f"CREATE {TABLE}:early SET name = 'early';", {})
@@ -403,7 +410,7 @@ class TestSubscribeLiveE2E:
         """The crux of the dual-line contract: 3.x sends KILLED, 2.6.x sends nothing."""
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
 
             async def _drain_to_exhaustion() -> int:
@@ -422,7 +429,7 @@ class TestSubscribeLiveE2E:
     async def test_no_notification_arrives_after_kill(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
             await SurrealDBConnectionManager.kill(live_id)
             await client.query(f"CREATE {TABLE}:after SET name = 'after';", {})
@@ -440,7 +447,7 @@ class TestSubscribeLiveE2E:
     async def test_kill_is_idempotent(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             await SurrealDBConnectionManager.kill(live_id)
             await SurrealDBConnectionManager.kill(live_id)
 
@@ -448,7 +455,7 @@ class TestSubscribeLiveE2E:
     async def test_two_readers_both_receive_every_notification(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             first = SurrealDBConnectionManager.subscribe_live(live_id)
             second = SurrealDBConnectionManager.subscribe_live(live_id)
             try:
@@ -480,7 +487,7 @@ class TestLiveClauseGuards:
     @pytest.mark.asyncio
     async def test_rejects_unsupported_clause(self, label: str, build: Any) -> None:
         with pytest.raises(SurrealDbError) as excinfo:
-            await build(Watched.objects()).live()
+            build(Watched.objects()).live()
         assert label in str(excinfo.value)
 
     @pytest.mark.asyncio
@@ -488,13 +495,13 @@ class TestLiveClauseGuards:
         from surreal_orm_lite import Count
 
         with pytest.raises(SurrealDbError, match=r"annotate\(\)"):
-            await Watched.objects().annotate(total=Count("id")).live()
+            Watched.objects().annotate(total=Count("id")).live()
 
     @pytest.mark.asyncio
     async def test_names_every_offending_clause_at_once(self) -> None:
         """A caller who chained three unusable clauses should not have to fix them one by one."""
         with pytest.raises(SurrealDbError) as excinfo:
-            await Watched.objects().select("name").limit(2).order_by("name").live()
+            Watched.objects().select("name").limit(2).order_by("name").live()
         message = str(excinfo.value)
         assert "select()" in message
         assert "limit()" in message
@@ -512,7 +519,7 @@ class TestLiveClauseGuards:
         )
         try:
             with pytest.raises(SurrealDbError) as excinfo:
-                await Watched.objects().live()
+                await Watched.objects().live().start()
         finally:
             await SurrealDBConnectionManager.close_connection()
         message = str(excinfo.value)
@@ -522,16 +529,14 @@ class TestLiveClauseGuards:
 
 class TestLiveE2E:
     @pytest.mark.asyncio
-    async def test_returns_a_uuid(self) -> None:
-        from uuid import UUID
-
+    async def test_a_started_stream_has_a_uuid(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            stream = await Watched.objects().live().start()
             try:
-                assert isinstance(live_id, UUID)
+                assert isinstance(stream.live_id, UUID)
             finally:
-                await SurrealDBConnectionManager.kill(live_id)
+                await stream.stop()
 
     @pytest.mark.asyncio
     async def test_missing_table_diverges_by_server_line(self) -> None:
@@ -542,15 +547,15 @@ class TestLiveE2E:
         """
         async with orm_client(TABLE):
             try:
-                live_id = await Watched.objects().live()
+                stream = await Watched.objects().live().start()
             except SurrealDbNotFoundError as exc:
                 # SurrealDB 3.x
                 assert TABLE in str(exc)
                 assert "DEFINE TABLE" in str(exc)
             else:
                 # SurrealDB 2.6.x
-                assert live_id is not None
-                await SurrealDBConnectionManager.kill(live_id)
+                assert stream.live_id is not None
+                await stream.stop()
 
 
 # ==================== Task 4 — LiveStream / watch() ====================
@@ -643,7 +648,7 @@ class TestSdkCouplingE2E:
         replay) is the connection-resilience epic (#422). Until then this pins the SDK behaviour that move relies on."""
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             try:
                 generator = await client.subscribe_live(live_id)
                 await client.query(f"CREATE {TABLE}:sdk SET name = 'sdk';", {})
@@ -721,7 +726,7 @@ class TestTeardownEndsStreamsE2E:
     async def test_close_connection_ends_an_open_stream(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
 
             async def consume() -> str:
@@ -754,7 +759,7 @@ class TestTeardownEndsStreamsE2E:
     async def test_close_all_connections_ends_an_open_stream(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
 
             async def consume() -> str:
@@ -894,7 +899,7 @@ class TestFailedKillE2E:
 
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             original = vars(SurrealDBConnectionManager)["_cached_client"]
             SurrealDBConnectionManager._cached_client = classmethod(  # type: ignore[method-assign,assignment]
                 lambda cls: _AngryClient()
@@ -1101,7 +1106,7 @@ class TestCancelledReadE2E:
     async def test_a_timed_out_read_on_subscribe_live_leaves_it_alive(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
             try:
                 with pytest.raises(TimeoutError):
@@ -1116,7 +1121,7 @@ class TestCancelledReadE2E:
     async def test_aclose_detaches_the_reader(self) -> None:
         async with orm_client(TABLE) as client:
             await _define_table(client)
-            live_id = await Watched.objects().live()
+            live_id = await _live_uuid()
             stream = SurrealDBConnectionManager.subscribe_live(live_id)
             await stream.aclose()
             with pytest.raises(StopAsyncIteration):
@@ -1133,7 +1138,7 @@ class TestReviewGuards:
         qs = Watched.objects()
         qs._tx = object()
         with pytest.raises(SurrealDbError, match=r"objects\(tx=\)"):
-            await qs.live()
+            qs.live()
 
     @pytest.mark.asyncio
     async def test_subscribe_live_on_http_names_the_transport(self) -> None:

@@ -200,6 +200,11 @@ and of the
   the field `Duration`. A `str` on a `datetime`, `date`, `Decimal` or `UUID` field, in a filter or a keyword write, is
   read as that type.
 - **A client shared between event loops or threads**: let the manager make one per loop.
+- **Removed forms from older code** raise an error: `_table_name: ClassVar[str]` (use
+  `SurrealConfigDict(table_name=…)`), `await qs.live()` for a uuid (use `async with qs.live() as stream:` or
+  `stream = await qs.live().start()` and read `stream` itself; `stream.live_id` only kills it or adds
+  `subscribe_live()` readers, it never replaces reading `stream`) and the `"$$"` filter escape (a string is data:
+  write `"$admin"`).
 - **Full SurrealDB-ORM code**: this project is `surreal_orm_lite`, not `surreal_orm`. It has no custom SDK, no CBOR
   protocol and no connection pool; its factories have no `Sequence`, `LazyAttribute` or `SubFactory`; its `match`
   lookup is a regex, and full-text search is `search()`.

@@ -27,7 +27,7 @@ Every database call is a coroutine. Models subclass `BaseSurrealModel`; queries 
 - [Command line](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/cli.md): surreal-orm-lite migrate, rollback, inspectdb, schemadiff, shell
 - [Testing](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/testing.md): ModelFactory, Faker and the pytest plugin
 - [Compatibility](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/compatibility.md): tested versions and every behaviour that differs between SurrealDB 2.x, 3.x, 4.x and the embedded engine
-- [Migrating to 0.50](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/migrating-to-0.50.md): from 0.40.x (the deprecated SDK 2.0 line) to the SDK 3.0 line: raw queries, get_client(), first() order, the embedded engine, 4.x migrations
+- [Migrating to 0.50](https://raw.githubusercontent.com/EulogySnowfall/SurrealDB-ORM-lite/main/docs/migrating-to-0.50.md): from 0.40.x (the deprecated SDK 2.0 line) to the SDK 3.0 line: raw queries, get_client(), first() order, the embedded engine, 4.x migrations, the removed deprecated forms
 
 ## Optional
 

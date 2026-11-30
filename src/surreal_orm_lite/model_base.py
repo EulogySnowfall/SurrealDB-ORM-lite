@@ -4,11 +4,9 @@ import copy
 import dataclasses
 import functools
 import logging
-import os
 import sys
 import types
 import typing
-import warnings
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -116,7 +114,6 @@ from .utils import (
     rich_write_type,
     statement_rows,
     user_namespace,
-    user_stacklevel,
     validate_alias_name,
     validate_edge_name,
     validate_field_name,
@@ -170,10 +167,6 @@ _INPUT_FUNCTIONS = frozenset({"function-before", "function-after", "function-wra
 _TUPLE: Any = tuple
 _ANNOTATED: Any = typing.Annotated
 
-# Pydantic's metaclass sits between ``__pydantic_init_subclass__`` and the user's ``class``
-# statement; a warning raised there must skip its frames to land on the user's line (v0.22.0).
-_PYDANTIC_DIR = os.path.dirname(os.path.abspath(pydantic.__file__))
-
 
 @functools.cache
 def _auth_mixin() -> "type[AuthenticatedUserMixin]":
@@ -185,16 +178,23 @@ def _auth_mixin() -> "type[AuthenticatedUserMixin]":
     return AuthenticatedUserMixin
 
 
-def _legacy_table_name(cls: type) -> str | None:
-    """Return the deprecated ``_table_name: ClassVar[str]`` of ``cls`` (or a base), else ``None``.
+def _refuse_legacy_table_name(cls: type) -> None:
+    """Refuse the removed ``_table_name: ClassVar[str]`` of ``cls`` or of a base, a plain mixin included (#421).
 
-    Only the ``ClassVar`` form is a plain ``str`` on the class, and it is the only form that ever
-    named a table. ``_table_name = "t"`` and ``_table_name: str = "t"`` are Pydantic **private
-    attributes** — the class answers a ``ModelPrivateAttr`` — and are ignored, as they always
-    should have been (the ``QuerySet`` used to interpolate that object's ``repr`` into SurrealQL).
+    Deprecated since v0.22.0 for ``model_config = SurrealConfigDict(table_name=…)``. Only the ``ClassVar`` form is a
+    plain ``str`` on the class, and it is the only form that ever named a table. ``_table_name = "t"`` and
+    ``_table_name: str = "t"`` are Pydantic **private attributes** — the class answers a ``ModelPrivateAttr`` — and
+    never named one: they are left alone.
+
+    Raises:
+        TypeError: the class carries the ``ClassVar``; the message names the key that replaces it.
     """
     legacy = getattr(cls, "_table_name", None)
-    return legacy if isinstance(legacy, str) else None
+    if isinstance(legacy, str):
+        raise TypeError(
+            f"{cls.__name__}._table_name was removed (deprecated since v0.22.0): it no longer names the table. "
+            f"Use model_config = SurrealConfigDict(table_name={legacy!r})."
+        )
 
 
 def _check_table_name(cls: type, key: str, name: Any) -> None:
@@ -1366,10 +1366,11 @@ class BaseSurrealModel(BaseModel):
         ``flexible_fields`` keys (v0.34.0), inherited values included (``schema.check_table_config()``):
         validated, never rewritten.
 
-        The deprecated ``_table_name: ClassVar[str]`` is checked the same way and warns once,
-        where it is defined — a subclass inheriting it does not warn again.
+        The removed ``_table_name: ClassVar[str]`` (#421) raises ``TypeError`` first, naming ``table_name``
+        (``_refuse_legacy_table_name()``).
         """
         super().__pydantic_init_subclass__(**kwargs)
+        _refuse_legacy_table_name(cls)
         configured = cls.model_config.get("table_name")
         if configured is not None:
             _check_table_name(cls, "table_name", configured)
@@ -1410,16 +1411,6 @@ class BaseSurrealModel(BaseModel):
             flexible_fields=cls.model_config.get("flexible_fields"),
             fields=cls.model_fields,
         )
-        legacy = cls.__dict__.get("_table_name")
-        if isinstance(legacy, str):
-            _check_table_name(cls, "_table_name", legacy)
-            message = (
-                f"{cls.__name__}._table_name is deprecated and will be removed in a future minor; "
-                "use model_config = SurrealConfigDict(table_name=…)."
-            )
-            if isinstance(configured, str):
-                message += " table_name wins."
-            warnings.warn(message, DeprecationWarning, stacklevel=user_stacklevel(also_skip=(_PYDANTIC_DIR,)))
 
     @classmethod
     def _check_vectors_and_indexes(cls) -> None:
@@ -3318,14 +3309,10 @@ class BaseSurrealModel(BaseModel):
     def get_table_name(cls) -> str:
         """Return the table this model reads and writes — the one name every query path uses.
 
-        ``model_config = SurrealConfigDict(table_name=…)`` when set (v0.22.0); else the
-        deprecated ``_table_name: ClassVar[str]``; else the class name.
+        ``model_config = SurrealConfigDict(table_name=…)`` when set (v0.22.0); else the class name.
         """
         configured = cls.model_config.get("table_name")
-        if isinstance(configured, str):
-            return configured
-        legacy = _legacy_table_name(cls)
-        return legacy if legacy is not None else cls.__name__
+        return configured if isinstance(configured, str) else cls.__name__
 
     @classmethod
     def get_connection_name(cls) -> str:
