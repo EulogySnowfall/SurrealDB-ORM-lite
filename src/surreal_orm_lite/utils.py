@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias, cast, get_origin
 from uuid import UUID
 
 import pydantic
@@ -963,6 +963,22 @@ def rich_filter_type(annotation: Any) -> type | None:
     if isinstance(bare, type):
         bare = _PYDANTIC_MARKER_TYPES.get(bare, bare)
     return bare if any(bare is kind for kind in RICH_FILTER_TYPES) else None
+
+
+def rich_write_type(annotation: Any) -> Any | None:
+    """The type a ``str`` keyword write to a field declared *annotation* is validated as (#221), or ``None``.
+
+    The type of :func:`rich_filter_type` (``datetime``, ``date``, ``timedelta``, ``Decimal``, ``UUID``, the ORM's
+    ``Duration``, a Pydantic datetime or date marker read as its base type), else a ``Range`` — bare or ``Range[T]``,
+    ``Optional`` and ``Annotated`` stripped as there — whose ``str`` is the SurrealQL text ``str()`` writes
+    (``"9..17"``), each bound validated as ``T``. ``list[datetime]``, ``datetime | str``, a sub-model or any other
+    annotation has none.
+    """
+    kind = rich_filter_type(annotation)
+    if kind is not None:
+        return kind
+    bare = _unwrap_bound_type(annotation)
+    return bare if bare is Range or get_origin(bare) is Range else None
 
 
 def _typed_filter_value(value: Any, field: str, lookup: str, field_types: FieldTypes, *, item: bool = False) -> Any:
