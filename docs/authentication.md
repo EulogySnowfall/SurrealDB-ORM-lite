@@ -125,7 +125,10 @@ Both raise `SurrealDbAuthenticationError` before sending anything without a stor
 access method without `WITH REFRESH`, after `revoke_tokens()`), on SurrealDB 2.x and on an embedded URL. A refresh token
 the server refuses is forgotten (`get_refresh_token()` returns `None`; the access token stays), unless another task or
 event loop rotated the pair meanwhile. A short-lived connection the ORM could not reach keeps the pair: the next use
-finds out whether the token was spent.
+finds out whether the token was spent. A session another identity call stores while a renewal runs (`signin()`,
+`authenticate()`, `invalidate()`) wins: the renewal raises `SurrealDbAuthenticationError` rather than hand back or put
+on a client a pair of the previous identity, and a request the server refused with 401 for that identity is not made
+again.
 
 ### Refresh tokens and several event loops
 
