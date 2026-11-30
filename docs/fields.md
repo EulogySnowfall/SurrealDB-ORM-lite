@@ -196,7 +196,7 @@ graced = await Subscription.objects().filter(grace__lte=Duration.parse("2h")).ex
 Filter values on rich fields are sent exactly like field values. A string given to `exact`, `gt`, `gte`, `lt`,
 `lte`, `in` or `not_in` on a `datetime`, `date`, `timedelta`, `Decimal`, `UUID` or `Duration` field is first read as
 that type (`filter(trial__gte="P7D")` is `timedelta(days=7)`), and one it cannot read raises `ValueError`
-(`filter(trial__gte="7d")`: SurrealQL duration text is a `Duration`'s); see
+(`filter(trial__gte="1h30m")`: SurrealQL duration text is a `Duration`'s); see
 [String values on rich fields](querying.md#string-values-on-rich-fields). Other lookups and the bounds of a `Range`
 take native values.
 
@@ -207,6 +207,49 @@ range. `contains` on a range column tests membership (`active_hours__contains=12
 ([section 21](realtime.md#21-live-queries-real-time-notifications)) write these values into the statement as
 SurrealQL literals (`1w`, `d'2026-02-01T00:00:00Z'`, `['pro']`, `9..17`), with the same results on
 both lines.
+
+### Strings in keyword writes
+
+```python
+pro = await Subscription(
+    id="pro",
+    started_at=datetime(2026, 3, 1, tzinfo=UTC),
+    renews_on=date(2026, 4, 1),
+    trial=timedelta(days=7),
+    price=Decimal("19"),
+    token=UUID("0190c3d1-5c3b-7cc6-8f8a-2d2b1f0e9a12"),
+    active_hours=Range(BoundIncluded(9), BoundExcluded(17)),
+).save()
+await pro.merge(renews_on="2026-05-01", trial="P14D", price="12.5")  # stored as datetime, duration, decimal
+pro.price                                                          # Decimal("12.5"), also with refresh=False
+await Subscription.objects().filter(id="pro").bulk_update(grace="1h30m")  # a Duration
+await Subscription.objects().update_or_create(
+    token="0190c3d1-5c3b-7cc6-8f8a-2d2b1f0e9a12", defaults={"active_hours": "8..18"}  # a Range[int]
+)
+# pro.merge(trial="1h30m") raises, before sending anything (SurrealQL duration text is a Duration's):
+# ValueError: merge(): the value '1h30m' given for 'trial' is not a valid timedelta: …
+await pro.delete()
+```
+
+A `str` given by keyword to a top-level field declared `datetime`, `date`, `timedelta`, `Duration`, `Decimal`, `UUID`
+or `Range[T]` (also `X | None`, `Annotated[X, …]` and Pydantic's `AwareDatetime` & co., read as their base type) is
+validated as that type before anything is sent, in `merge()` (with and without `server_values=`, `refresh=False` and
+`tx=`), `bulk_update()` and `update_or_create(defaults=...)`. The native value is stored and the instance holds it,
+also when no row comes back (`refresh=False`, a buffered transaction). The string is read as Pydantic reads the bare
+type, without the field's own constraints or validators: ISO 8601 text or a Unix time for a `datetime`, an ISO date
+for a `date`, ISO 8601 (`"PT1H"`) or `"HH:MM:SS"` for a `timedelta`, SurrealQL duration text (`"1h30m"`) for a
+`Duration`, a finite number for a `Decimal`, a hexadecimal uuid for a `UUID` and SurrealQL range text (`"9..17"`)
+for a `Range[T]`, each bound validated as `T`. A string the type cannot read raises `ValueError` naming the field,
+before anything is sent. Before v0.50.15 such a string was stored as a string
+([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221)), which a native filter no longer matched
+and a read could fail to load (see the
+[upgrade note](querying.md#string-values-on-rich-fields) for rows written that way).
+
+Every other value is sent as given, the very object: a value already of the field's type, `None`, a value that is not
+a `str` (a `float` on a `Decimal` field stays a float), a `SurrealFunc`, a sub-model `dict`, a container
+(`list[datetime]`), a field of any other type (`datetime | str` included) and an undeclared key. `save()`,
+`update()` and the create of `get_or_create()`/`update_or_create()` validate the whole model as before; the
+`atomic_*()` helpers and raw queries send their values as given.
 
 ### Precision and `Decimal`
 
@@ -651,8 +694,8 @@ await pizza.update()
 
 Give geometry objects wherever the field does not validate the value. The values of the other
 lookups (`exact`, `contains`, …) are bound as given, and keyword writes (`merge()`, `bulk_update()`, the `atomic_*`
-helpers) are not validated against the field
-([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221)): a
+helpers) are not validated against a geometry field (only the rich scalar types are, see
+[Strings in keyword writes](#strings-in-keyword-writes)): a
 `(longitude, latitude)` pair or a GeoJSON dict there is sent as an array or an object, which
 matches nothing or is stored as such. Models do not validate assignments, so
 `pizza.entrance = (-73.9877, 40.7546)` keeps the tuple, which Pydantic warns about when it
