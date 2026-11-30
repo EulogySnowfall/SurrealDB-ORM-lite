@@ -40,11 +40,10 @@ SurrealQL, so it is checked when the class is defined: a value that is not an id
 `TypeError`. Every `SurrealConfigDict` key is optional for type checkers since v0.22.0, so
 `SurrealConfigDict(table_name="order_line")` alone type-checks.
 
-> **Deprecated:** the undocumented `_table_name: ClassVar[str] = "order_line"` class attribute
-> still works and emits a `DeprecationWarning` when the class is defined; it will be removed in a
-> future minor. It now applies to every path: before v0.22.0 only the `objects()` QuerySet used
-> it, so `save()` and the other instance methods wrote to the class-name table. When both are
-> set, `table_name` wins.
+> **Removed:** the undocumented `_table_name: ClassVar[str] = "order_line"` class attribute,
+> deprecated since v0.22.0, no longer names the table: a `class` statement carrying it, directly or
+> through a mixin, raises `TypeError` naming `model_config = SurrealConfigDict(table_name="order_line")`.
+> A `_table_name` without `ClassVar` is a Pydantic private attribute and never named a table.
 
 ## 15. Server-side values: `SurrealFunc` + `server_values=`
 
