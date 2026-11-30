@@ -1,4 +1,4 @@
-__version__ = "0.50.14"
+__version__ = "0.50.16"
 
 from ._sdk import BoundExcluded, BoundIncluded
 from .aggregations import Aggregation, Avg, Count, Max, Min, Sum

@@ -22,11 +22,12 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import pytest
-from pydantic import AwareDatetime, Field, FutureDate, FutureDatetime, NaiveDatetime, PastDate, PastDatetime
+from pydantic import AwareDatetime, BaseModel, Field, FutureDate, FutureDatetime, NaiveDatetime, PastDate, PastDatetime
 from surrealdb import BoundExcluded, BoundIncluded, RecordID
 
 from surreal_orm_lite import (
     BaseSurrealModel,
+    BufferedTransaction,
     Duration,
     Q,
     QueryCache,
@@ -34,12 +35,21 @@ from surreal_orm_lite import (
     Subquery,
     SurrealConfigDict,
     SurrealDBConnectionManager,
+    SurrealFunc,
     Var,
+    _client,
+    _sdk,
+    encoding,
 )
 from surreal_orm_lite.testing import embedded_database
-from surreal_orm_lite.utils import build_filter_condition, rich_filter_type
+from surreal_orm_lite.utils import build_filter_condition, rich_filter_type, rich_write_type
 from tests._readme_tables import ROOT, assert_server_header_sentence, assert_server_rows, doc_part, guide
+from tests._sdk_calls import CRUD, QUERIES, record
 from tests.conftest import orm_client
+
+
+class TlMeta(BaseModel):
+    at: datetime | None = None
 
 
 class TlEvent(BaseSurrealModel):
@@ -57,6 +67,8 @@ class TlEvent(BaseSurrealModel):
     stamps: list[datetime] = []
     loose: datetime | str | None = None
     aware: AwareDatetime | None = None
+    span: Range[int] | None = None
+    meta: TlMeta | None = None
 
 
 class TlNote(BaseSurrealModel):
@@ -499,11 +511,11 @@ class TestTypedLookupsE2E:
             assert _ids(await TlEvent.objects().all()) == ["e2"]
 
     async def test_rows_stored_as_strings_and_the_upgrade_statement(self, kind: str) -> None:
-        """A datetime stored as a string (``merge()`` still writes one, #221) no longer matches a string lookup; the
-        one-off statement of the upgrade note converts it on every line."""
+        """A datetime stored as a string (``merge()`` wrote one before #221, a raw query still does) no longer
+        matches a string lookup; the one-off statement of the upgrade note converts it on every line."""
         async with events_db(kind) as client:
-            legacy = await TlEvent(id="legacy", label="legacy").save()
-            await legacy.merge(at="2026-03-01T00:00:00Z")
+            await TlEvent(id="legacy", label="legacy").save()
+            await client.query("UPDATE tl_event:legacy SET at = $at;", {"at": "2026-03-01T00:00:00Z"})
             [[row]] = await client.query("SELECT at.is_string() AS text FROM tl_event:legacy;")
             assert row == {"text": True}
             assert _ids(await TlEvent.objects().filter(at__gte=_CUTOFF).exec()) == ["e2"]
@@ -537,6 +549,311 @@ class TestTypedLiveQueryE2E:
                 assert (event.instance.id, event.instance.token) == ("hit", _U2)
 
 
+# --------------------------------------------------------------------------- keyword writes (#221)
+#
+# A ``str`` given by keyword to a top-level rich field (the types above, and ``Range[T]``) in ``merge()`` (with and
+# without ``server_values=``), ``bulk_update()`` and ``update_or_create(defaults=…)`` is validated as that field's
+# type before anything is sent, so the native value is stored; an unreadable one raises ``ValueError`` naming the
+# field. Every other value is sent as v0.22.2 sent it.
+
+#: (keyword, string, the native value it stands for)
+_WRITTEN_AS_THE_FIELD_TYPE = [
+    ("at", "2026-03-01T10:30:00+02:00", datetime(2026, 3, 1, 8, 30, tzinfo=UTC)),
+    ("day", "2026-03-04", date(2026, 3, 4)),
+    ("ttl", "PT1H30M", timedelta(hours=1, minutes=30)),
+    ("ttl", "01:00:00", timedelta(hours=1)),
+    ("grace", "1h30m", Duration.parse("1h30m")),
+    ("price", "10.25", Decimal("10.25")),
+    ("token", str(_U3).upper(), _U3),
+    ("when_", _CUTOFF, _CUTOFF_NATIVE),
+    ("happened", _CUTOFF, _CUTOFF_NATIVE),
+    ("aware", _CUTOFF, _CUTOFF_NATIVE),
+    ("span", "1..5", Range(BoundIncluded(1), BoundExcluded(5))),
+]
+
+#: (keyword, unreadable string, the type the message names)
+_UNWRITABLE = [
+    ("at", "soon", "datetime"),
+    ("day", "2026-13-01", "date"),
+    ("ttl", "1h30m", "timedelta"),
+    ("grace", "PT1H", "Duration"),
+    ("price", "NaN", "Decimal"),
+    ("token", "not-a-uuid", "UUID"),
+    ("span", "1 to 5", "Range"),
+    ("at", "$now", "datetime"),
+]
+
+#: Keyword values sent as v0.22.2 sent them: the very object, whatever the field.
+_SENT_AS_GIVEN: list[tuple[str, Any]] = [
+    ("at", _CUTOFF_NATIVE),
+    ("at", None),
+    ("at", 1700000000),
+    ("day", datetime(2026, 1, 1, tzinfo=UTC)),
+    ("ttl", timedelta(minutes=5)),
+    ("grace", Duration.parse("5m")),
+    ("price", 1.5),
+    ("price", 3),
+    ("price", Decimal("2.5")),
+    ("token", _U1),
+    ("span", Range(BoundIncluded(1), BoundExcluded(5))),
+    ("loose", _CUTOFF),
+    ("stamps", [_CUTOFF]),
+    ("meta", {"at": _CUTOFF}),
+    ("missing", _CUTOFF),
+    ("id", "e9"),
+]
+
+
+def _typed(**data: Any) -> dict[str, Any]:
+    return TlEvent._typed_keywords(data, "merge()")
+
+
+@pytest.mark.usefixtures("_no_client")
+class TestKeywordWriteValues:
+    @pytest.mark.parametrize(("key", "text", "native"), _WRITTEN_AS_THE_FIELD_TYPE)
+    def test_string_read_as_the_field_type(self, key: str, text: str, native: Any) -> None:
+        value = _typed(**{key: text})[key]
+        assert type(value) is type(native)
+        assert value == native
+
+    @pytest.mark.parametrize(("key", "value"), _SENT_AS_GIVEN)
+    def test_other_values_kept(self, key: str, value: Any) -> None:
+        typed = _typed(**{key: value, "label": "x"})
+        assert list(typed) == [key, "label"]
+        assert typed[key] is value
+
+    def test_server_value_kept(self) -> None:
+        now = SurrealFunc("time::now()")
+        assert _typed(at=now)["at"] is now
+
+    @pytest.mark.parametrize(("key", "text", "kind"), _UNWRITABLE)
+    def test_unreadable_string_raises_naming_the_field(self, key: str, text: str, kind: str) -> None:
+        with pytest.raises(ValueError) as raised:
+            _typed(**{key: text})
+        assert str(raised.value).startswith(f"merge(): the value {text!r} given for '{key}' is not a valid {kind}: ")
+
+    def test_column_key_names_the_python_field(self) -> None:
+        with pytest.raises(ValueError, match=r"^merge\(\): the value 'soon' given for 'when_' is not a valid datetime"):
+            _typed(happened="soon")
+
+    def test_write_types(self) -> None:
+        assert {name: kind for name, (kind, _) in TlEvent._write_types().items()} == {
+            "at": "datetime",
+            "day": "date",
+            "ttl": "timedelta",
+            "grace": "Duration",
+            "price": "Decimal",
+            "token": "UUID",
+            "when_": "datetime",
+            "aware": "datetime",
+            "span": "Range",
+        }
+        assert TlNote._write_types() == {}
+
+    @pytest.mark.parametrize(
+        ("annotation", "expected"),
+        [
+            (Range[int], Range[int]),
+            (Range[datetime] | None, Range[datetime]),
+            (Annotated[Range[int] | None, Field(description="x")], Range[int]),
+            (Range, Range),
+            (datetime | None, datetime),
+            (list[Range[int]], None),
+            (Range[int] | str, None),
+            (list[Annotated[int, ["x"]]], None),
+        ],
+    )
+    def test_rich_write_type(self, annotation: Any, expected: Any) -> None:
+        assert rich_write_type(annotation) == expected
+
+    async def test_refused_before_any_request(self) -> None:
+        event = TlEvent(id="e1")
+        with pytest.raises(ValueError, match=r"^merge\(\): the value '1h30m' given for 'ttl'"):
+            await event.merge(ttl="1h30m")
+        with pytest.raises(ValueError, match=r"^merge\(\): the value '1h30m' given for 'ttl'"):
+            await event.merge(ttl="1h30m", refresh=False)
+        with pytest.raises(ValueError, match=r"^merge\(\): the value '1h30m' given for 'ttl'"):
+            await event.merge(ttl="1h30m", server_values={"label": SurrealFunc("'x'")})
+        with pytest.raises(ValueError, match=r"^bulk_update\(\): the value 'soon' given for 'at'"):
+            await TlEvent.objects().filter(label="x").bulk_update(at="soon")
+        with pytest.raises(ValueError, match=r"^update_or_create\(defaults=\): the value 'x' given for 'token'"):
+            await TlEvent.objects().update_or_create(label="x", defaults={"token": "x"})
+        assert event.ttl is None
+
+    async def test_refused_call_leaves_the_transaction_as_it_was(self) -> None:
+        tx = BufferedTransaction()
+        with pytest.raises(ValueError, match="is not a valid datetime"):
+            await TlEvent(id="e1").merge(tx=tx, at="soon")
+        with pytest.raises(ValueError, match="is not a valid datetime"):
+            await TlEvent.objects(tx=tx).filter(label="x").bulk_update(at="soon")
+        assert tx.statements == []
+        assert tx.variables == {}
+
+    @pytest.mark.parametrize("refresh", [True, False])
+    async def test_buffered_merge_holds_and_queues_the_native_value(self, refresh: bool) -> None:
+        tx = BufferedTransaction()
+        event = TlEvent(id="e1")
+        await event.merge(tx=tx, at=_CUTOFF, ttl="PT5M", label=_CUTOFF, refresh=refresh)
+        assert (event.at, event.ttl, event.label) == (_CUTOFF_NATIVE, timedelta(minutes=5), _CUTOFF)
+        [data] = [value for value in tx.variables.values() if isinstance(value, dict)]
+        expected = {"at": _CUTOFF_NATIVE, "ttl": timedelta(minutes=5), "label": _CUTOFF}
+        assert _sdk.cbor_encode(data) == _sdk.cbor_encode(encoding.encode(expected))
+
+    async def test_buffered_server_values_merge(self) -> None:
+        tx = BufferedTransaction()
+        event = TlEvent(id="e1")
+        await event.merge(tx=tx, token=str(_U3), server_values={"label": SurrealFunc("'x'")})
+        assert event.token == _U3
+        assert _U3 in tx.variables.values()
+        assert str(_U3) not in tx.variables.values()
+
+    async def test_buffered_bulk_update_queues_the_native_value(self) -> None:
+        tx = BufferedTransaction()
+        assert await TlEvent.objects(tx=tx).filter(label="x").bulk_update(price="2.5", label="2.5") == 0
+        values = list(tx.variables.values())
+        assert [value for value in values if isinstance(value, Decimal)] == [Decimal("2.5")]
+        assert [value for value in values if isinstance(value, str)] == ["x", "2.5"]
+
+
+#: (keyword, string written, the native value read back)
+_STORED_AS_THE_FIELD_TYPE = [
+    ("at", "2026-03-01T00:00:00Z", datetime(2026, 3, 1, tzinfo=UTC)),
+    ("day", "2026-03-04", date(2026, 3, 4)),
+    ("ttl", "PT45M", timedelta(minutes=45)),
+    ("grace", "45m", Duration.parse("45m")),
+    ("price", "2.75", Decimal("2.75")),
+    ("token", str(_U3), _U3),
+]
+
+
+async def _stored_natively(client: Any, key: str, field: str) -> bool:
+    """Whether *field* of ``tl_event:<key>`` holds a value that is not a string (``.is_string()`` is the portable check:
+    ``x.is_datetime()`` on a string reads the text, ``type::is::datetime()`` is ``type::is_datetime()`` on 3.x)."""
+    result = await client.query(f"SELECT VALUE {field} != NONE AND {field}.is_string() = false FROM tl_event:{key};", {})
+    rows = result[0] if result and isinstance(result[0], list) else result
+    return rows == [True]
+
+
+@pytest.mark.parametrize("kind", ["mem", "ws"])
+class TestTypedKeywordWritesE2E:
+    @pytest.mark.parametrize(("field", "text", "native"), _STORED_AS_THE_FIELD_TYPE)
+    @pytest.mark.parametrize("refresh", [True, False])
+    async def test_merge(self, kind: str, field: str, text: str, native: Any, refresh: bool) -> None:
+        async with events_db(kind) as client:
+            event = await TlEvent.objects().get("e1")
+            await event.merge(refresh=refresh, **{field: text})
+            assert getattr(event, field) == native
+            assert isinstance(getattr(event, field), type(native))  # a read may give the SDK's datetime subclass
+            assert await _stored_natively(client, "e1", field)
+            assert getattr(await TlEvent.objects().get("e1"), field) == native
+            assert _ids(await TlEvent.objects().filter(**{field: native}).exec()) == ["e1"]
+
+    @pytest.mark.parametrize("refresh", [True, False])
+    async def test_merge_with_server_values(self, kind: str, refresh: bool) -> None:
+        async with events_db(kind) as client:
+            event = await TlEvent.objects().get("e1")
+            await event.merge(
+                at="2026-03-01T00:00:00Z", token=str(_U3), server_values={"label": SurrealFunc("'set'")}, refresh=refresh
+            )
+            assert (event.at, event.token) == (datetime(2026, 3, 1, tzinfo=UTC), _U3)
+            assert await _stored_natively(client, "e1", "at")
+            assert await _stored_natively(client, "e1", "token")
+            got = await TlEvent.objects().get("e1")
+            assert (got.at, got.token, got.label) == (datetime(2026, 3, 1, tzinfo=UTC), _U3, "set")
+
+    async def test_merge_in_a_transaction(self, kind: str) -> None:
+        async with events_db(kind) as client:
+            event = await TlEvent.objects().get("e1")
+            async with SurrealDBConnectionManager.transaction() as tx:
+                await event.merge(tx=tx, ttl="PT45M", price="2.75")
+                assert (event.ttl, event.price) == (timedelta(minutes=45), Decimal("2.75"))
+            assert await _stored_natively(client, "e1", "ttl")
+            assert await _stored_natively(client, "e1", "price")
+
+    async def test_range(self, kind: str) -> None:
+        async with events_db(kind) as client:
+            event = await TlEvent.objects().get("e1")
+            await event.merge(span="1..5")
+            assert event.span == Range(BoundIncluded(1), BoundExcluded(5))
+            assert await _stored_natively(client, "e1", "span")
+            assert (await TlEvent.objects().get("e1")).span == Range(BoundIncluded(1), BoundExcluded(5))
+
+    async def test_bulk_update(self, kind: str) -> None:
+        async with events_db(kind) as client:
+            count = await TlEvent.objects().filter(label="old").bulk_update(at="2026-03-01T00:00:00Z", token=str(_U3))
+            assert count == 1
+            assert await _stored_natively(client, "e1", "at")
+            assert await _stored_natively(client, "e1", "token")
+            got = await TlEvent.objects().get("e1")
+            assert (got.at, got.token) == (datetime(2026, 3, 1, tzinfo=UTC), _U3)
+
+    async def test_update_or_create_defaults(self, kind: str) -> None:
+        async with events_db(kind) as client:
+            updated, created = await TlEvent.objects().update_or_create(
+                label="old", defaults={"ttl": "PT45M", "day": "2026-03-04"}
+            )
+            assert (created, updated.ttl, updated.day) == (False, timedelta(minutes=45), date(2026, 3, 4))
+            assert await _stored_natively(client, "e1", "ttl")
+            assert await _stored_natively(client, "e1", "day")
+            made, created = await TlEvent.objects().update_or_create(label="fresh", defaults={"id": "e3", "price": "4.5"})
+            assert (created, made.price) == (True, Decimal("4.5"))
+            assert await _stored_natively(client, "e3", "price")
+
+    async def test_unreadable_value_sends_nothing(self, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        async with events_db(kind) as client:
+            event = await TlEvent.objects().get("e1")
+            calls = record(monkeypatch, client, *QUERIES, *CRUD)
+            with pytest.raises(ValueError, match="given for 'ttl' is not a valid timedelta"):
+                await event.merge(ttl="1h30m", label="changed")
+            with pytest.raises(ValueError, match="given for 'token' is not a valid UUID"):
+                await TlEvent.objects().filter(label="old").bulk_update(token="nope")
+            with pytest.raises(ValueError, match="given for 'price' is not a valid Decimal"):
+                await TlEvent.objects().update_or_create(label="old", defaults={"price": "cheap"})
+            assert calls == []
+            assert (event.ttl, event.label) == (timedelta(minutes=30), "old")
+            got = await TlEvent.objects().get("e1")
+            assert (got.ttl, got.token, got.price, got.label) == (timedelta(minutes=30), _U1, Decimal("1.5"), "old")
+
+    async def test_other_values_sent_as_given(self, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Values already of the field's type, other fields, ``None`` and sub-model dicts: the SDK call gets the bytes
+        the encoding boundary makes of the values as given, as before #221."""
+        sent: list[Any] = []
+        for name in ("merge", "query"):
+            real = getattr(_client, name)
+
+            def spy(*args: Any, _real: Any = real, **kwargs: Any) -> Any:
+                sent.append(args[2] if len(args) > 2 else kwargs.get("variables"))
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(_client, name, spy)
+        data: dict[str, Any] = {
+            "at": _CUTOFF_NATIVE,
+            "price": Decimal("2.5"),
+            "token": _U3,
+            "ttl": None,
+            "label": _CUTOFF,
+            "loose": _CUTOFF,
+            "stamps": [_CUTOFF_NATIVE],
+            "meta": {"at": _CUTOFF},
+        }
+        async with events_db(kind):
+            event = await TlEvent.objects().get("e1")
+            sent.clear()
+            await event.merge(**data)
+            await event.merge(refresh=False, **data)
+            await event.merge(server_values={"grace": SurrealFunc("1h")}, **data)
+            await TlEvent.objects().filter(label=_CUTOFF).bulk_update(**data)
+        merged, unrefreshed, server, bulk = (
+            next(variables for variables in sent if variables and marker in variables)
+            for marker in ("at", "data", "_sv_at", "_v0")
+        )
+        expected = _sdk.cbor_encode(encoding.encode(data))
+        assert _sdk.cbor_encode(merged) == expected
+        assert _sdk.cbor_encode(unrefreshed["data"]) == expected
+        assert _sdk.cbor_encode({key: server[f"_sv_{key}"] for key in data}) == expected
+        assert _sdk.cbor_encode({key: bulk[f"_v{i}"] for i, key in enumerate(data)}) == expected
+
+
 # --------------------------------------------------------------------------- docs
 
 _SERVER_ROW = [
@@ -549,10 +866,41 @@ _SERVER_ROW = [
 _HEADER_SENTENCE = "The row added in v0.50.14 was measured on 2.7.0, 3.3.5, 4.0.1 and the embedded engine."
 
 
+_WRITES_ROW = [
+    "A `str` keyword value on a `datetime`, `date`, `timedelta`/`Duration`, `Decimal`, `UUID` or `Range[T]` field",
+    "same on both lines: `merge()`, `bulk_update()` and `update_or_create(defaults=)` store the native value; an "
+    "unreadable string raises `ValueError`",
+    "same on both lines (verified on 3.3.5)",
+    "v0.50.15",
+]
+_WRITES_SENTENCE = "The row added in v0.50.15 was measured on 2.7.0, 3.3.5, 4.0.1 and the embedded engine."
+
+
 class TestTypedLookupsDocs:
     def test_behaviour_table(self) -> None:
         assert_server_rows([_SERVER_ROW])
         assert_server_header_sentence(_HEADER_SENTENCE)
+
+    def test_keyword_writes_behaviour_table(self) -> None:
+        assert_server_rows([_WRITES_ROW])
+        assert_server_header_sentence(_WRITES_SENTENCE)
+
+    def test_fields_guide_section(self) -> None:
+        part = " ".join(doc_part("### Strings in keyword writes").split())
+        for text in (
+            'await pro.merge(renews_on="2026-05-01", trial="P14D", price="12.5")',
+            "ValueError: merge(): the value '1h30m' given for 'trial' is not a valid timedelta",
+            'pro.merge(trial="1h30m") raises, before sending anything',
+            "validated as that type before anything is sent",
+            "with and without `server_values=`, `refresh=False` and `tx=`",
+            "`bulk_update()` and `update_or_create(defaults=...)`",
+            "the instance holds it",
+            "without the field's own constraints or validators",
+            'SurrealQL range text (`"9..17"`)',
+            "raises `ValueError` naming the field, before anything is sent",
+            "a sub-model `dict`",
+        ):
+            assert text in part, text
 
     def test_querying_guide_section(self) -> None:
         part = " ".join(doc_part("### String values on rich fields").split())
@@ -563,8 +911,8 @@ class TestTypedLookupsDocs:
             "raises `ValueError` naming the field and the lookup, before any request",
             "`Q(...).to_sql()`",
             "**Upgrading: rows stored as strings.**",
-            "Keyword writes are not validated against the field yet",
-            "Pass native values",
+            "since v0.50.15 they write it as the field's type",
+            "Each statement runs in its own transaction",
             "UPDATE (SELECT VALUE id FROM event WHERE at.is_string()) SET at = <datetime> at;",
         ):
             assert text in part, text

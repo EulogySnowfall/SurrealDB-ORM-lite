@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, SupportsIndex, TypeAlias, cast, get_origin
 from uuid import UUID
 
 import pydantic
@@ -57,10 +57,12 @@ VARIABLE_NAME_VALUE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)")
 #: The largest ``limit()``/``offset()`` value: SurrealQL's largest integer (a signed 64-bit one).
 MAX_PAGING_VALUE = 2**63 - 1
 
-#: The ``DeprecationWarning`` of the ``"$$"`` escape (:func:`unescape_filter_value`): the same text whatever the value.
-ESCAPE_DEPRECATED = (
-    "A filter value starting with '$$' is read with one '$' less: the '$$' escape is deprecated. A string filter "
-    "value is always data, so write it with one '$' less; Var('name') references a query variable."
+#: The ``ValueError`` of the removed ``"$$"`` escape (:func:`refuse_dollar_escape`): the same text whatever the value,
+#: which it never quotes.
+ESCAPE_REMOVED = (
+    "A filter value starting with '$$' is refused: the '$$' escape was removed. A string filter value is always "
+    "data, so write it with one '$' less ('$$name' becomes '$name'); to compare with a string that does start with "
+    "'$$', bind it: filter(field=Var('v')).variables(v=...). Var('name') references a query variable."
 )
 
 
@@ -801,12 +803,13 @@ def _text_condition(
     or objects gives (``[true, true]``, truthy), which then reached the function and failed the query; such a path is
     an array, never matches, and matches the negation on both lines.
 
-    The value is a ``str`` — data, whatever it starts with, the ``"$$"`` escape unescaped and a variable-like value
-    noted as in :func:`build_filter_condition` — or a ``Var`` reference, except for ``like``/``ilike``, whose
+    The value is a ``str`` — data, whatever it starts with, but for the removed ``"$$"`` escape (refused) and a
+    variable-like value noted as in :func:`build_filter_condition` — or a ``Var`` reference, except for ``like``/``ilike``, whose
     pattern is translated to a regular expression before it is bound (:func:`_like_regex`).
 
     Raises:
-        ValueError: a ``Var`` given to ``like``/``ilike``, or a value that is neither a ``str`` nor a ``Var``.
+        ValueError: a ``Var`` given to ``like``/``ilike``, a value that is neither a ``str`` nor a ``Var``, or one
+            starting with ``"$$"`` (:func:`refuse_dollar_escape`).
     """
     if isinstance(value, Var):
         if lookup in ("like", "ilike"):
@@ -821,7 +824,7 @@ def _text_condition(
     variable_like = VARIABLE_NAME_VALUE.fullmatch(value)
     if subqueries is not None and variable_like is not None:
         subqueries.variable_like.append(variable_like.group(1))
-    value = unescape_filter_value(value, warn=subqueries is None or subqueries.warn)
+    refuse_dollar_escape(value)
     if lookup in ("like", "ilike"):
         value = _like_regex(value, ignore_case=lookup == "ilike")
     var_name = f"_f{counter}"
@@ -844,27 +847,25 @@ def _list_item(item: Any, field: str, lookup: str) -> Any:
     return item
 
 
-def unescape_filter_value(value: Any, *, warn: bool = True) -> Any:
-    """The data a scalar filter value stands for: *value* itself, but for the deprecated ``"$$"`` escape.
+def refuse_dollar_escape(value: Any) -> None:
+    """Refuse a scalar filter value written with the removed ``"$$"`` escape (#421).
 
     A ``str`` is data, whatever it starts with: ``"$x"`` is compared with the string ``"$x"``, and only
     ``Var("x")`` references the query variable ``$x``. The ``"$$"`` escape of v0.14.3, written when ``"$x"``
-    still read as a reference, keeps its meaning so that escaped values find the same records: a ``str``
-    starting with ``"$$"`` is the same string with one ``$`` less (``"$$x"`` is ``"$x"``, ``"$$$x"`` is
-    ``"$$x"``), with a ``DeprecationWarning`` saying to write the value with one ``$`` less
-    (:data:`ESCAPE_DEPRECATED`, the same text whatever the value). An item of a list lookup never had the escape,
-    and is not unescaped.
+    still read as a reference, read a ``str`` starting with ``"$$"`` as the same string with one ``$`` less;
+    deprecated in v0.28.1, it was removed before the Beta freeze. Such a value is refused rather than silently
+    compared as it is, which would stop finding the records it found: the message (:data:`ESCAPE_REMOVED`, the same
+    text whatever the value) says to write it with one ``$`` less, or to bind a string that does start with ``"$$"``
+    through ``Var()`` and ``variables()``. An item of a list lookup never had the escape: it is data, never checked.
 
     Args:
         value: a scalar filter value, or a ``get_or_create()``/``update_or_create()`` ``exact`` criterion.
-        warn: emit the ``DeprecationWarning`` (the WHERE builder does once per read; the create payload of the same
-            call and a statement compiled again for the same read do not).
+
+    Raises:
+        ValueError: *value* is a ``str`` starting with ``"$$"``.
     """
-    if not (isinstance(value, str) and value.startswith("$$")):
-        return value
-    if warn:
-        warnings.warn(ESCAPE_DEPRECATED, DeprecationWarning, stacklevel=user_stacklevel())
-    return value[1:]
+    if isinstance(value, str) and value.startswith("$$"):
+        raise ValueError(ESCAPE_REMOVED)
 
 
 def warn_on_variable_names(names: Iterable[str], variables: Collection[str]) -> None:
@@ -965,6 +966,22 @@ def rich_filter_type(annotation: Any) -> type | None:
     return bare if any(bare is kind for kind in RICH_FILTER_TYPES) else None
 
 
+def rich_write_type(annotation: Any) -> Any | None:
+    """The type a ``str`` keyword write to a field declared *annotation* is validated as (#221), or ``None``.
+
+    The type of :func:`rich_filter_type` (``datetime``, ``date``, ``timedelta``, ``Decimal``, ``UUID``, the ORM's
+    ``Duration``, a Pydantic datetime or date marker read as its base type), else a ``Range`` — bare or ``Range[T]``,
+    ``Optional`` and ``Annotated`` stripped as there — whose ``str`` is the SurrealQL text ``str()`` writes
+    (``"9..17"``), each bound validated as ``T``. ``list[datetime]``, ``datetime | str``, a sub-model or any other
+    annotation has none.
+    """
+    kind = rich_filter_type(annotation)
+    if kind is not None:
+        return kind
+    bare = _unwrap_bound_type(annotation)
+    return bare if bare is Range or get_origin(bare) is Range else None
+
+
 def _typed_filter_value(value: Any, field: str, lookup: str, field_types: FieldTypes, *, item: bool = False) -> Any:
     """*value* read as the type of the rich field *field* when it is a ``str`` (#220); any other value unchanged.
 
@@ -1011,8 +1028,7 @@ def build_filter_condition(
 
     A ``str`` value is data, whatever it starts with: ``"$x"`` is bound and compared with the string ``"$x"``.
     ``Var("x")`` is the only reference to a query variable, written ``$x``. A scalar ``str`` starting with
-    ``"$$"`` (the deprecated escape) loses one ``$``, with a ``DeprecationWarning`` (:func:`unescape_filter_value`)
-    unless ``subqueries.warn`` is false. The name of a scalar ``str`` that is ``$`` and a variable name (``"$x"``
+    ``"$$"`` (the escape removed in #421) raises ``ValueError`` (:func:`refuse_dollar_escape`). The name of a scalar ``str`` that is ``$`` and a variable name (``"$x"``
     gives ``x``) is noted in ``subqueries.variable_like``: ``QuerySet._build_where`` checks it against the
     statement's ``variables()`` and SurrealDB's session parameters (``$auth``…) once every condition is compiled
     (:func:`warn_on_variable_names`). On an edge endpoint column such a value is not a record id: when it names a
@@ -1173,8 +1189,8 @@ def build_filter_condition(
         subqueries.variable_like.append(variable_like.group(1))
     typed = field_types is not None and field in field_types and lookup in _TYPED_SCALAR_LOOKUPS
     if typed and isinstance(value, str) and value.startswith("$"):
-        typed = False  # data, the "$$" escape included: compared as it is, as in v0.22.2
-    value = unescape_filter_value(value, warn=subqueries is None or subqueries.warn)
+        typed = False  # data: compared as it is, as in v0.22.2
+    refuse_dollar_escape(value)
     if typed:
         value = _typed_filter_value(value, field, lookup, cast(FieldTypes, field_types))
     elif is_record_id_column and lookup in _RECORD_ID_SCALAR_LOOKUPS:

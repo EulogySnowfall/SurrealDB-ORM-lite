@@ -2784,17 +2784,6 @@ class TestRoutedLiveE2E:
                 await _read_one(stream)
             assert stream.is_active is False
 
-    async def test_the_deprecated_uuid_form_starts_on_the_models_connection(self) -> None:
-        async with _live_connections():
-            with pytest.warns(DeprecationWarning, match="async with"):
-                live_id = await MdEvent.objects().live()
-            assert await _lives("md_a", "md_event") == [str(live_id)]
-            assert await _lives("md_b", "md_event") == []
-            # The uuid is the caller's: no stream registered it, so kill() acts on the current connection.
-            async with SurrealDBConnectionManager.using("md_a"):
-                await SurrealDBConnectionManager.kill(live_id)
-            assert await _lives("md_a", "md_event") == []
-
 
 # === One transaction, one connection (spec §6.1 tagging, §6.3, §6.6, §7.1, X1, X1m) =========================
 
@@ -3299,7 +3288,7 @@ def _substitute(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 async def _run(call: Callable[[], Any]) -> Any:
     """Run *call*: await the coroutine it returns (a queryset read or write), else return what it returns (the stream
-    of ``live()`` or ``watch()``, which is never awaited: ``await qs.live()`` is the deprecated uuid form)."""
+    of ``live()`` or ``watch()``, which is never awaited: ``await qs.live()`` was removed, #421)."""
     result = call()
     return await result if inspect.iscoroutine(result) else result
 

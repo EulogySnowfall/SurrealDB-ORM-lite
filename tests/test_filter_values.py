@@ -5,9 +5,9 @@ path: ``filter()``, ``Q`` (``|``, ``&``, ``~``), ``get()``, ``count()``, ``exist
 ``update_or_create()``, ``bulk_update()`` by filter, ``cache()``, a subquery and a live query (the value written as
 the string literal ``'$x'``). ``filter(token=Var("x"))`` reads the variable ``$x`` given to ``variables()``.
 
-The ``"$$"`` escape of v0.14.3 keeps its meaning for one more cycle: a scalar value starting with ``"$$"`` is the
-same value with one ``$`` less (``"$$x"`` is the string ``"$x"``), with a ``DeprecationWarning`` whose text is the
-same whatever the value. A scalar value that is exactly ``$`` and the name of a variable the statement's
+The ``"$$"`` escape of v0.14.3, deprecated in v0.28.1, was removed before the Beta freeze (#421): a scalar value
+starting with ``"$$"`` raises ``ValueError`` before any request, whose text is the same whatever the value and says
+to write it with one ``$`` less, or to bind a string that does start with ``"$$"`` through ``Var()``. A scalar value that is exactly ``$`` and the name of a variable the statement's
 ``variables()`` give — ``filter(age__lte="$max_age").variables(max_age=25)``, which read ``$max_age`` until v0.28.1
 — is still the string, with a ``UserWarning`` naming ``Var("max_age")``. So is a scalar value that is exactly ``$``
 and the name of one of SurrealDB's session parameters (``$access``, ``$auth``, ``$session``, ``$token``): ``"$auth"``
@@ -148,10 +148,11 @@ def _fresh_state() -> Iterator[None]:
     live._RECENTLY_KILLED.clear()
 
 
-#: The ``"$$"`` escape's ``DeprecationWarning``: the same text whatever the value.
-_ESCAPE_WARNING = (
-    "A filter value starting with '$$' is read with one '$' less: the '$$' escape is deprecated. A string filter "
-    "value is always data, so write it with one '$' less; Var('name') references a query variable."
+#: The refusal of the removed ``"$$"`` escape: the same text whatever the value.
+_ESCAPE_REFUSAL = (
+    "A filter value starting with '$$' is refused: the '$$' escape was removed. A string filter value is always "
+    "data, so write it with one '$' less ('$$name' becomes '$name'); to compare with a string that does start with "
+    "'$$', bind it: filter(field=Var('v')).variables(v=...). Var('name') references a query variable."
 )
 
 
@@ -273,33 +274,55 @@ class TestVarIsTheReference:
 
 @pytest.mark.usefixtures("_no_client")
 class TestDollarEscape:
-    """``"$$x"`` is still the string ``"$x"`` as a scalar value, with a ``DeprecationWarning``."""
+    """``"$$x"`` was the string ``"$x"`` until #421: it is refused now, naming what to write instead."""
 
-    @pytest.mark.parametrize(("value", "data"), [("$$x", "$x"), ("$$", "$"), ("$$$x", "$$x"), ("$$x y", "$x y")])
-    def test_one_dollar_less(self, value: str, data: str) -> None:
-        with pytest.warns(DeprecationWarning) as caught:
-            assert build_filter_condition("token", "exact", value, 0) == ("token = $_f0", {"_f0": data}, 1)
-        assert [str(warning.message) for warning in caught] == [_ESCAPE_WARNING]
+    @pytest.mark.usefixtures("_no_warning")
+    @pytest.mark.parametrize("value", ["$$x", "$$", "$$$x", "$$x y"])
+    def test_refused(self, value: str) -> None:
+        with pytest.raises(ValueError) as raised:
+            build_filter_condition("token", "exact", value, 0)
+        assert str(raised.value) == _ESCAPE_REFUSAL
 
-    def test_the_warning_points_at_the_caller(self) -> None:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            FvItem.objects().filter(token="$$x")._build_where()
-        [warning] = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-        assert warning.filename == __file__
+    @pytest.mark.usefixtures("_no_warning")
+    @pytest.mark.parametrize("lookup", ["exact", "lt", "lte", "gt", "gte", "contains", "not_contains"])
+    def test_refused_whatever_the_lookup(self, lookup: str) -> None:
+        with pytest.raises(ValueError, match="'\\$\\$' escape was removed"):
+            FvItem.objects().filter(**{f"token__{lookup}": "$$x"})._build_where()
 
+    @pytest.mark.usefixtures("_no_warning")
+    def test_refused_in_q_and_a_subquery(self) -> None:
+        with pytest.raises(ValueError, match="escape was removed"):
+            FvItem.objects().filter(Q(name="a") | ~Q(token="$$x"))._compile_query()
+        with pytest.raises(ValueError, match="escape was removed"):
+            FvNote.objects().filter(item__in=FvItem.objects().filter(token="$$x"))._compile_query()
+
+    @pytest.mark.usefixtures("_no_warning")
     def test_the_record_id_column(self) -> None:
-        with pytest.warns(DeprecationWarning):
-            assert FvItem.objects().filter(id="$$x")._compile_query()[1] == {"_f0": RecordID("fv_item", "$x")}
+        with pytest.raises(ValueError, match="escape was removed"):
+            FvItem.objects().filter(id="$$x")._compile_query()
 
     @pytest.mark.usefixtures("_no_warning")
-    def test_the_get_or_create_payload_matches_the_lookup(self) -> None:
-        """The record ``get_or_create(token="$$x")`` creates is the one its lookup finds: ``token = "$x"``."""
-        assert FvItem.objects()._criteria_payload({"token": "$$x"}) == {"token": "$x"}
+    def test_the_get_or_create_payload(self) -> None:
+        with pytest.raises(ValueError, match="escape was removed"):
+            FvItem.objects()._criteria_payload({"token": "$$x"})
 
     @pytest.mark.usefixtures("_no_warning")
-    def test_a_list_item_is_not_unescaped(self) -> None:
+    def test_a_live_query(self) -> None:
+        with pytest.raises(ValueError, match="escape was removed"):
+            FvItem.objects().filter(token="$$x").live()
+
+    @pytest.mark.usefixtures("_no_warning")
+    def test_a_list_item_is_data(self) -> None:
+        """A list lookup never had the escape: its items are data, ``"$$"`` included, as before."""
         assert build_filter_condition("token", "in", ["$$x"], 0) == ("token IN $_f0", {"_f0": ["$$x"]}, 1)
+
+    @pytest.mark.usefixtures("_no_warning")
+    def test_a_var_binds_a_string_starting_with_two_dollars(self) -> None:
+        """The replacement for a string that does start with ``"$$"``: a ``Var`` and ``variables()``, bound as data."""
+        assert FvItem.objects().filter(token=Var("v")).variables(v="$$x")._compile_query() == (
+            "SELECT * FROM fv_item WHERE token = $v;",
+            {"v": "$$x"},
+        )
 
 
 #: Each statement a queryset compiles, for ``filter(token="$x")`` (its subquery, for the last three), with
@@ -371,11 +394,11 @@ class TestVariableNameWarning:
             FvItem.objects().filter(token="$x", name="$x").filter(Q(token__lte="$x")).variables(x=1)._compile_query()
         assert _messages(caught) == [_variable_warning("x")]
 
-    def test_the_escape_warns_of_the_escape_only(self) -> None:
-        """``"$$x"`` was the string ``"$x"`` before v0.28.1 too: nothing changed, the escape's warning is the only one."""
-        with _recorded() as caught:
+    def test_the_escape_is_refused_without_a_warning(self) -> None:
+        """``"$$x"`` is refused (#421), before any variable-name warning."""
+        with _recorded() as caught, pytest.raises(ValueError, match="escape was removed"):
             FvItem.objects().filter(token="$$x").variables(x=1)._compile_query()
-        assert [(warning.category, str(warning.message)) for warning in caught] == [(DeprecationWarning, _ESCAPE_WARNING)]
+        assert list(caught) == []
 
     @pytest.mark.usefixtures("_no_warning")
     def test_a_name_variables_does_not_give(self) -> None:
@@ -445,11 +468,11 @@ class TestSessionParameterWarning:
             qs._compile_query()
         assert _messages(caught) == [_parameter_warning("auth"), _parameter_warning("session")]
 
-    def test_the_escape_warns_of_the_escape_only(self) -> None:
-        """``"$$auth"`` was the string ``"$auth"`` before v0.28.1 too: the escape's warning is the only one."""
-        with _recorded() as caught:
-            assert FvItem.objects().filter(token="$$auth")._compile_query()[1] == {"_f0": "$auth"}
-        assert [(warning.category, str(warning.message)) for warning in caught] == [(DeprecationWarning, _ESCAPE_WARNING)]
+    def test_the_escape_is_refused_without_a_warning(self) -> None:
+        """``"$$auth"`` is refused (#421), before any session-parameter warning."""
+        with _recorded() as caught, pytest.raises(ValueError, match="escape was removed"):
+            FvItem.objects().filter(token="$$auth")._compile_query()
+        assert list(caught) == []
 
     @pytest.mark.usefixtures("_no_warning")
     @pytest.mark.parametrize("value", [*_OTHER_NAMES, "$auth.id", "$authx", "$ auth", "auth"])
@@ -937,24 +960,33 @@ class TestStringsAreDataE2E:
 
 @pytest.mark.parametrize("kind", ["mem", "ws"])
 class TestDollarEscapeE2E:
-    async def test_escaped_value_finds_the_string(self, kind: str) -> None:
-        async with values_db(kind):
-            with pytest.warns(DeprecationWarning):
-                assert _ids(await FvItem.objects().filter(token="$$x").exec()) == ["a"]
+    """The removed escape (#421) is refused before any request; the replacements find the records."""
 
-    async def test_once_per_cached_read(self, kind: str) -> None:
-        """A miss compiles the statement twice (key, then read): the escape still warns once per read."""
+    async def test_refused_before_any_request(self, kind: str) -> None:
         async with values_db(kind):
-            for _ in range(2):  # a miss, then a hit
-                with _recorded() as caught:
-                    assert _ids(await FvItem.objects().filter(token="$$x").cache().exec()) == ["a"]
-                assert _messages(caught, DeprecationWarning) == [_ESCAPE_WARNING]
+            before = {row.id: row.token for row in await FvItem.objects().all()}
+            for call in (
+                lambda: FvItem.objects().filter(token="$$x").exec(),
+                lambda: FvItem.objects().filter(token="$$x").cache().exec(),
+                lambda: FvItem.objects().get_or_create(token="$$x"),
+                lambda: FvItem.objects().update_or_create(token="$$x", defaults={"name": "new"}),
+            ):
+                with pytest.raises(ValueError) as raised:
+                    await call()
+                assert str(raised.value) == _ESCAPE_REFUSAL
+            assert {row.id: row.token for row in await FvItem.objects().all()} == before
 
-    async def test_get_or_create_converges(self, kind: str) -> None:
+    async def test_one_dollar_less_finds_the_string(self, kind: str) -> None:
+        """``"$$x"`` found ``"$x"``: ``"$x"`` is that string, data."""
         async with values_db(kind):
-            with pytest.warns(DeprecationWarning):
-                found, created = await FvItem.objects().get_or_create(token="$$x")
+            assert _ids(await FvItem.objects().filter(token="$x").exec()) == ["a"]
+            found, created = await FvItem.objects().get_or_create(token="$x")
             assert (found.id, created) == ("a", False)
+
+    async def test_a_var_finds_a_string_starting_with_two_dollars(self, kind: str) -> None:
+        async with values_db(kind):
+            await FvItem(id="dd", token="$$x", name="DD").save()
+            assert _ids(await FvItem.objects().filter(token=Var("v")).variables(v="$$x").exec()) == ["dd"]
 
 
 @pytest.mark.parametrize("kind", ["mem", "ws"])
@@ -984,11 +1016,10 @@ class TestVariableNameWarningE2E:
     async def test_once_when_a_missing_subquery_table_resends(self, kind: str) -> None:
         """SurrealDB 3.x has the statement re-sent with the subquery of the missing table empty: still one warning."""
         async with values_db(kind):
-            qs = FvItem.objects().filter(token="$x", name="$$A").filter(name__in=FvGhost.objects().select("name"))
+            qs = FvItem.objects().filter(token="$x", name="$A").filter(name__in=FvGhost.objects().select("name"))
             with _recorded() as caught:
                 assert await qs.variables(x="x").exec() == []
             assert _messages(caught) == [_variable_warning("x")]
-            assert _messages(caught, DeprecationWarning) == [_ESCAPE_WARNING]
 
     async def test_get_or_create_and_update_or_create(self, kind: str) -> None:
         """A criterion naming a variable of the queryset's ``variables()`` is refused, whatever its lookup: nothing is
@@ -1383,7 +1414,8 @@ class TestFilterValueDocs:
             'compares `name` with the string `"$admin"`',
             "`Var(...)` is the only way to reference a query variable",
             '`"$$admin"`',
-            "`DeprecationWarning`",
+            "a filter value starting with `$$` raises `ValueError` before any request",
+            '`filter(name=Var("v")).variables(v="$$admin")`',
             'write `"$admin"`',
             "`UserWarning`",
             '`filter(age__lte="$max_age").variables(max_age=25)`',

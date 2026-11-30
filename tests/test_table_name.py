@@ -6,9 +6,8 @@ relation targets — so one key renames the model's table everywhere. A path tha
 the class name would silently split one model over two tables; the E2E tests below prove there
 is none by asking the server which tables exist (``INFO FOR DB``).
 
-The legacy ``_table_name: ClassVar[str]`` spelling was only ever honoured by reads. It is now a
-deprecated fallback honoured by reads **and** writes, with a ``DeprecationWarning`` attributed
-to the module holding the ``class`` statement.
+The legacy ``_table_name: ClassVar[str]`` spelling, deprecated since v0.22.0, was removed before the Beta freeze
+(#421): a ``class`` statement carrying it raises ``TypeError``, naming ``SurrealConfigDict(table_name=…)``.
 
 E2E tables are dedicated (``tn_*``, plus the class names that must stay absent) and dropped on
 entry and exit by ``orm_client``. Same behaviour on SurrealDB 2.x and 3.x.
@@ -32,7 +31,7 @@ from surreal_orm_lite import (
 from surreal_orm_lite.enum import LiveAction
 from tests.conftest import orm_client
 
-TN_TABLES = ("tn_item_tbl", "TnItem", "tn_holder", "tn_holds", "tn_legacy", "TnLegacy")
+TN_TABLES = ("tn_item_tbl", "TnItem", "tn_holder", "tn_holds")
 
 
 class TnThing(BaseSurrealModel):
@@ -51,11 +50,6 @@ class TnHolder(BaseSurrealModel):
     model_config = SurrealConfigDict(table_name="tn_holder")
 
     id: str | None = None
-
-
-def _table_name_warnings(records: Any) -> list[warnings.WarningMessage]:
-    """The ``DeprecationWarning``s about ``_table_name`` among ``records``."""
-    return [w for w in records if issubclass(w.category, DeprecationWarning) and "_table_name" in str(w.message)]
 
 
 async def _db_tables(client: Any) -> set[str]:
@@ -138,39 +132,48 @@ class TestTableNameConfig:
         assert "SELECT * FROM tn_acct_user WHERE" in access_ddl
         assert "TnAcctUser" not in table_ddl + access_ddl
 
-    def test_legacy_table_name_is_deprecated_but_honoured(self) -> None:
-        with pytest.warns(DeprecationWarning, match="_table_name") as records:
+    def test_legacy_table_name_is_refused(self) -> None:
+        """``_table_name: ClassVar[str]`` was removed (#421): the ``class`` statement raises, naming the key to use."""
+        with pytest.raises(TypeError) as excinfo:
 
             class TnLegacyUnit(BaseSurrealModel):
                 _table_name: ClassVar[str] = "tn_legacy"
                 id: str | None = None
 
-        ours = _table_name_warnings(records)
-        assert len(ours) == 1
-        # Attributed to the class statement — not to pydantic's metaclass nor to the ORM.
-        assert ours[0].filename == __file__
-        message = str(ours[0].message)
-        assert "TnLegacyUnit._table_name is deprecated" in message
-        assert "SurrealConfigDict(table_name=" in message
-        assert "wins" not in message
-        assert TnLegacyUnit.get_table_name() == "tn_legacy"
-        assert TnLegacyUnit.objects()._model_table == "tn_legacy"
-        assert TnLegacyUnit(id="a")._record_id() == RecordID("tn_legacy", "a")
+        message = str(excinfo.value)
+        assert "TnLegacyUnit._table_name" in message
+        assert "removed" in message
+        assert "model_config = SurrealConfigDict(table_name='tn_legacy')" in message
 
-    def test_table_name_wins_over_legacy(self) -> None:
-        with pytest.warns(DeprecationWarning, match="table_name wins") as records:
+    def test_legacy_table_name_is_refused_next_to_table_name(self) -> None:
+        with pytest.raises(TypeError, match=r"SurrealConfigDict\(table_name="):
 
             class TnBoth(BaseSurrealModel):
                 model_config = SurrealConfigDict(table_name="tn_both")
                 _table_name: ClassVar[str] = "tn_legacy"
                 id: str | None = None
 
-        assert len(_table_name_warnings(records)) == 1
-        assert TnBoth.get_table_name() == "tn_both"
-        assert TnBoth.objects()._model_table == "tn_both"
+    def test_legacy_table_name_from_a_mixin_is_refused(self) -> None:
+        """A plain mixin carrying the ``ClassVar`` named the table too: it is refused, not silently ignored."""
+
+        class Named:
+            _table_name: ClassVar[str] = "tn_legacy"
+
+        with pytest.raises(TypeError, match=r"TnMixed\._table_name"):
+
+            class TnMixed(Named, BaseSurrealModel):
+                id: str | None = None
+
+    @pytest.mark.parametrize("name", ["a;b", "bad-name", ""])
+    def test_invalid_legacy_table_name_is_refused_the_same_way(self, name: str) -> None:
+        with pytest.raises(TypeError, match="_table_name"):
+
+            class TnLegacyBad(BaseSurrealModel):
+                _table_name: ClassVar[str] = name
+                id: str | None = None
 
     def test_legacy_private_attr_is_ignored(self) -> None:
-        """Without ``ClassVar`` it is a Pydantic private attribute: it never named a table."""
+        """Without ``ClassVar`` it is a Pydantic private attribute: it never named a table, and is not refused."""
         with warnings.catch_warnings(record=True) as records:
             warnings.simplefilter("always")
 
@@ -182,36 +185,11 @@ class TestTableNameConfig:
                 _table_name: str = "x"
                 id: str | None = None
 
-        assert _table_name_warnings(records) == []
+        assert [w for w in records if "_table_name" in str(w.message)] == []
         for model in (TnPrivate, TnPrivateAnnotated):
             assert model.get_table_name() == model.__name__
             # It used to be the repr of a ModelPrivateAttr, interpolated into SurrealQL.
             assert model.objects()._model_table == model.__name__
-
-    def test_legacy_subclass_does_not_warn_again(self) -> None:
-        with pytest.warns(DeprecationWarning, match="_table_name"):
-
-            class TnLegacyParent(BaseSurrealModel):
-                _table_name: ClassVar[str] = "tn_legacy"
-                id: str | None = None
-
-        with warnings.catch_warnings(record=True) as records:
-            warnings.simplefilter("always")
-
-            class TnLegacyChild(TnLegacyParent):
-                extra: str = ""
-
-        assert _table_name_warnings(records) == []
-        assert TnLegacyChild.get_table_name() == "tn_legacy"
-        assert TnLegacyChild.objects()._model_table == "tn_legacy"
-
-    @pytest.mark.parametrize("name", ["a;b", "bad-name", ""])
-    def test_invalid_legacy_table_name_rejected(self, name: str) -> None:
-        with pytest.raises(ValueError, match="_table_name"):
-
-            class TnLegacyBad(BaseSurrealModel):
-                _table_name: ClassVar[str] = name
-                id: str | None = None
 
 
 class TestTableNameE2E:
@@ -283,24 +261,3 @@ class TestTableNameE2E:
             assert envelope["action"] == LiveAction.CREATE
             assert envelope["record"] == RecordID("tn_item_tbl", "w")
             assert envelope["result"]["name"] == "watched"
-
-    @pytest.mark.asyncio
-    async def test_legacy_model_reads_and_writes_same_table(self) -> None:
-        with pytest.warns(DeprecationWarning, match="_table_name"):
-
-            class TnLegacy(BaseSurrealModel):
-                _table_name: ClassVar[str] = "tn_legacy"
-                id: str | None = None
-                name: str = ""
-
-        async with orm_client(*TN_TABLES) as client:
-            await TnLegacy(id="x", name="legacy").save()
-
-            fetched = await TnLegacy.objects().get("x")
-            assert isinstance(fetched, TnLegacy)
-            assert fetched.name == "legacy"
-            assert await TnLegacy.objects().count() == 1
-
-            tables = await _db_tables(client)
-            assert "tn_legacy" in tables
-            assert "TnLegacy" not in tables

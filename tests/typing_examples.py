@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, assert_type
+from uuid import UUID
 
 from pydantic import Field
 from surrealdb import RecordID
@@ -40,6 +41,7 @@ from surreal_orm_lite import (
     Index,
     IndexState,
     LineStringField,
+    LiveModelStream,
     ModelCodeGenerator,
     MultiLineStringField,
     MultiPointField,
@@ -875,6 +877,16 @@ async def factory_create_forms() -> None:
     assert_type(await FactoryUserFactory.create(), FactoryUser)
     assert_type(await FactoryUserFactory.create_batch(2), list[FactoryUser])
     assert_type(await PlainFactory.create(), BaseSurrealModel)
+
+
+async def live_uuid_forms() -> None:
+    """#421: ``await qs.live()`` was removed — mypy reports ``await stream`` on a ``LiveModelStream`` (its
+    ``__await__`` exists at run time only, to raise) —; the uuid is the ``live_id`` of a started stream."""
+    stream: LiveModelStream[Person] = Person.objects().live()
+    started = await stream.start()
+    assert_type(started, LiveModelStream[Person])
+    assert_type(started.live_id, UUID | None)
+    await started.stop()
 
 
 def connection_error_flags(error: SurrealDbConnectionError) -> tuple[bool, bool, AuthTokens | None]:

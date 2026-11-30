@@ -84,6 +84,7 @@ guide says so and [Compatibility](compatibility.md) lists every difference. Comi
   - [Order of `first()` and of pages](migrating-to-0.50.md#order-of-first-and-of-pages)
   - [The embedded engine is SurrealDB 4.0](migrating-to-0.50.md#the-embedded-engine-is-surrealdb-40)
   - [Migrations on SurrealDB 4.x](migrating-to-0.50.md#migrations-on-surrealdb-4x)
+  - [Deprecated forms removed](migrating-to-0.50.md#deprecated-forms-removed)
 - **[Contributing](contributing.md)**
 
 ## Sections by number

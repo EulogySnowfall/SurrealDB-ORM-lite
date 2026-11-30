@@ -207,9 +207,12 @@ queries. `Var(...)` is the only way to reference a query variable, whose value `
 gives.
 
 Until v0.28.1 a value starting with `$` was read as a variable reference (deprecated since
-v0.14.3), and `"$$admin"` was how to write the string `"$admin"`. That escape keeps its meaning,
-deprecated: a filter value starting with `$$` loses one `$` (`"$$admin"` finds `"$admin"`: write
-`"$admin"`), with a `DeprecationWarning`; an item of an `in` list never had the escape.
+v0.14.3), and `"$$admin"` was how to write the string `"$admin"`. That escape, deprecated in
+v0.28.1, was removed: a filter value starting with `$$` raises `ValueError` before any request
+(it used to lose one `$`), in `filter()`, `Q`, subqueries, live queries and the criteria of
+`get_or_create()`/`update_or_create()`; write `"$admin"`. To compare with a string that does start
+with `$$`, bind it: `filter(name=Var("v")).variables(v="$$admin")`. An item of an `in` list never
+had the escape: it is data.
 
 A call written for the old reading, such as `filter(age__lte="$max_age").variables(max_age=25)`,
 now compares `age` with the string `"$max_age"`: a number sorts below a string, so `lt` and `lte`
@@ -351,17 +354,20 @@ Everything else is sent as before: a `str` starting with `$` (data, see
 `list[datetime]`, `datetime | str` and `Range[datetime]`: pass native values there. A `Q` compiled on its own
 (`Q(...).to_sql()`) knows no model and binds its strings as they are.
 
-**Upgrading: rows stored as strings.** Keyword writes are not validated against the field yet
-([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221)): `merge()`, `bulk_update()` and the
-`atomic_*()` helpers still store a string given for a typed column as a string, and so does a raw query. Such a row
-matched a string lookup by type order and no longer does (a native value never matched it). Pass native values
-(`datetime`, `timedelta`, `Duration`, `Decimal`, `UUID`) to these writes, and convert each column already holding
-strings once, with the cast of its type (`<datetime>`, `<duration>`, `<decimal>` or `<uuid>`; a
-`date` column is a `<datetime>`), measured on SurrealDB 2.7.0, 3.3.5 and 4.0.1:
+**Upgrading: rows stored as strings.** Before v0.50.15, `merge()`, `bulk_update()` and `update_or_create(defaults=...)`
+stored a string given for a typed column as a string; since v0.50.15 they write it as the field's type
+([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221), see
+[Strings in keyword writes](fields.md#strings-in-keyword-writes)). The `atomic_*()` helpers and a raw query still send a
+string as it is. Such a row matched a string lookup by type order and no longer does (a native value never matched
+it). Convert each column already holding strings once, with the cast of its type (`<datetime>`, `<duration>`,
+`<decimal>` or `<uuid>`; a `date` column is a `<datetime>`), measured on SurrealDB 2.7.0, 3.3.5 and 4.0.1:
 
 ```surql
 UPDATE (SELECT VALUE id FROM event WHERE at.is_string()) SET at = <datetime> at;
 ```
+
+Each statement runs in its own transaction: one string the cast cannot read makes its statement fail and convert
+nothing in that column, so fix or clear that row and run the statement again.
 
 ### Fields ending in an underscore
 

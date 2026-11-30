@@ -50,8 +50,8 @@ from .utils import (
     is_select_item,
     non_negative_int,
     parse_lookup,
+    refuse_dollar_escape,
     statement_rows,
-    unescape_filter_value,
     validate_alias_name,
     validate_field_name,
     validate_patch_operations,
@@ -117,12 +117,15 @@ def _bulk_create_arguments(arguments: Mapping[str, Any]) -> None:
 
 def _bulk_update_arguments(arguments: Mapping[str, Any]) -> None:
     """:meth:`QuerySet.bulk_update`'s argument checks, for ``invalidates(refuse_args=…)`` (#320), in this order: a
-    value that is a subquery (v0.27.0), then a computed field or an edge endpoint among the fields to write."""
+    value that is a subquery (v0.27.0), a computed field or an edge endpoint among the fields to write, then a ``str``
+    a rich field cannot read (#221)."""
     values: Mapping[str, Any] = arguments["kwargs"]
     for field, value in values.items():
         if _subquery.subquery_of(value) is not None:
             raise ValueError(_subquery.value_written(field))
-    arguments["self"].model._reject_computed_writes(values, "bulk_update()")
+    model = arguments["self"].model
+    model._reject_computed_writes(values, "bulk_update()")
+    model._typed_keywords(values, "bulk_update()")
 
 
 def _patch_arguments(arguments: Mapping[str, Any]) -> None:
@@ -2967,16 +2970,21 @@ class QuerySet:
         Returns:
             The number of updated records (``0`` inside a buffered transaction, whose statements run at commit).
 
-        The materialized view, a queryset read ``as_of()``, then a subquery value and a computed field or an edge
-        endpoint among the fields are refused in this order, before any request and before the table is noted on the
-        ``objects(tx=…)`` transaction or put in flight: a refused call leaves the transaction as it was and drops no
-        cached read (#320).
+        A ``str`` given for a top-level ``datetime``, ``date``, ``timedelta``, ``Duration``, ``Decimal``, ``UUID`` or
+        ``Range[T]`` field is validated as that type and written as the native value (#221,
+        :meth:`~surreal_orm_lite.model_base.BaseSurrealModel._typed_keywords`); every other value is written as given.
+
+        The materialized view, a queryset read ``as_of()``, then a subquery value, a computed field or an edge
+        endpoint among the fields and a ``str`` a rich field cannot read are refused in this order, before any request
+        and before the table is noted on the ``objects(tx=…)`` transaction or put in flight: a refused call leaves the
+        transaction as it was and drops no cached read (#320).
 
         Raises:
             TypeError: the model is a materialized view (v0.32.0), before any request.
             SurrealDbError: the queryset reads ``as_of()``, before any request.
             ValueError: a value is a ``Subquery`` or a QuerySet (v0.27.0), before any request: filter with it, and
-                pass the value to write; a field is a computed field or an edge endpoint.
+                pass the value to write; a field is a computed field or an edge endpoint; a ``str`` the type of its
+                rich field cannot read (#221), naming the field.
 
         Example::
 
@@ -2985,8 +2993,9 @@ class QuerySet:
         """
         if not kwargs:
             return 0
-        # A sub-model dict or instance is assigned whole, its keys those save() writes (#218).
-        values = self.model._assigned_values(kwargs)
+        # A str given for a rich field is written as that field's type (#221). A sub-model dict or instance is
+        # assigned whole, its keys those save() writes (#218).
+        values = self.model._assigned_values(self.model._typed_keywords(kwargs, "bulk_update()"))
 
         def compile_statement(compiler: SubqueryCompiler) -> tuple[str, dict[str, Any]]:
             where_clause, where_vars = self._write_where(compiler)
@@ -3080,9 +3089,8 @@ class QuerySet:
 
         Values go through the same interpretation the WHERE builder applies, so the row that
         gets created is the row the next lookup finds: a ``str`` is data, ``"$admin"`` included;
-        the deprecated ``"$$admin"`` escape is un-escaped to ``"$admin"`` (otherwise it filtered on
-        ``"$admin"`` but stored ``"$$admin"``, never converging and creating a duplicate on every
-        call), without a second warning (the lookup warns). A model instance is written as its
+        a ``str`` starting with ``"$$"`` (the escape removed in #421) raises ``ValueError``, as the lookup does
+        (:func:`~surreal_orm_lite.utils.refuse_dollar_escape`). A model instance is written as its
         record id, the value its lookup binds (v0.22.0): ``get_or_create(customer=alice)`` stores
         ``customer = RecordID(...)``. A ``str`` on a top-level ``datetime``, ``date``, ``timedelta``, ``Duration``,
         ``Decimal`` or ``UUID`` field is read as that type, as the lookup reads it (#220): ``update_or_create(
@@ -3093,7 +3101,7 @@ class QuerySet:
 
         A ``Var("t")`` criterion naming a variable the lookup binds (:meth:`_lookup_variables`: this
         queryset's ``variables()`` and those of its subquery criteria) is written as that variable's value,
-        through :func:`~surreal_orm_lite.utils.as_record_value` — data, never un-escaped (issue #252): the lookup
+        through :func:`~surreal_orm_lite.utils.as_record_value` — data, never checked for ``"$$"`` (issue #252): the lookup
         compared the column with that value, so the next identical call finds the record.
         ``get_or_create(title=Var("t"))`` with ``variables(t="mine")`` writes ``title = "mine"``. Any other
         ``Var`` — a session parameter (``Var("auth")``), a name no ``variables()`` gives — is refused: its value
@@ -3101,7 +3109,8 @@ class QuerySet:
 
         Raises:
             SurrealDbError: an ``exact`` ``Var`` criterion naming no variable the lookup binds.
-            ValueError: an unsaved model instance; and what compiling the criteria raises (:meth:`_lookup_variables`).
+            ValueError: an unsaved model instance, a ``str`` starting with ``"$$"``; and what compiling the criteria
+                raises (:meth:`_lookup_variables`).
         """
         payload: dict[str, Any] = {}
         variables: dict[str, Any] | None = None
@@ -3117,11 +3126,12 @@ class QuerySet:
                     raise SurrealDbError(_unwritable_variable(field_name, value.name))
                 payload[field_name] = as_record_value(variables[value.name])
                 continue
-            value = as_record_value(unescape_filter_value(value, warn=False))
+            refuse_dollar_escape(value)
+            value = as_record_value(value)
             column = self.model.to_db_field(field_name)
             if isinstance(value, str) and column in field_types:
                 # Read as the rich field's type, as the lookup's WHERE read it (#220), so merge() and the create
-                # write the native value the lookup found, never the string (#221: a write keeps a str as it is).
+                # write the native value the lookup found, never the string.
                 value = _typed_filter_value(value, column, lookup, field_types)
             payload[field_name] = value
         return payload
@@ -3375,6 +3385,11 @@ class QuerySet:
         ``SurrealDbError`` (unless the model sets ``extra="allow"``), and a missing required
         field raises ``ValidationError`` at construction.
 
+        A ``str`` in ``defaults`` for a top-level ``datetime``, ``date``, ``timedelta``, ``Duration``,
+        ``Decimal``, ``UUID`` or ``Range[T]`` field is validated as that type before the lookup, so the
+        update writes the native value, as ``merge()`` does (#221); one the type cannot read raises
+        ``ValueError`` naming the field, before any request.
+
         On an edge model (v0.22.0) the endpoints are lookup criteria, never data:
         ``update_or_create(in_=a, out=b, defaults={"weight": 3})`` finds or relates ``a -> b``
         and writes ``weight``. ``defaults`` naming an endpoint (``in_``/``in``/``out``) raises
@@ -3419,6 +3434,8 @@ class QuerySet:
             raise SurrealDbError("update_or_create() requires at least one lookup criteria.")
         defaults = defaults or {}
         self.model._reject_endpoint_writes(defaults, "update_or_create(defaults=)")
+        # A str default for a rich field is written as that field's type, refused before the lookup if unreadable (#221).
+        defaults = self.model._typed_keywords(defaults, "update_or_create(defaults=)")
         matches = await self._lookup_matches(criteria)
         if len(matches) > 1:
             raise SurrealDbError("update_or_create() matched multiple records; the lookup criteria are not unique.")
@@ -3668,8 +3685,9 @@ class QuerySet:
         a KNN operator and never notifies it. So is a subquery holding ``similar_to()``: the nearest records change
         with every write. Read them with ``similar_to()`` and watch them by id.
 
-        ``await qs.live()`` — the v0.19.0 form returning the uuid — still works and is
-        deprecated, and never resubscribes: the caller owns that uuid.
+        ``await qs.live()`` — the v0.19.0 form returning the uuid, deprecated since v0.20.0 — was removed (#421): it
+        raises ``TypeError`` naming its replacement, ``stream = await qs.live().start()`` (or ``async with``): read
+        ``stream`` itself, and keep ``stream.live_id`` for ``kill()`` or for additional ``subscribe_live()`` readers.
 
         **Dropped connections (v0.21.0).** With ``auto_resubscribe=True`` (the default, as in the
         full ORM) a stream whose WebSocket drops resubscribes on a new connection, with backoff,

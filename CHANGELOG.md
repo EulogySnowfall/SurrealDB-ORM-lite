@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.16] - 2026-11-30
+
+### Removed
+
+- Three deprecated forms are removed before the Beta API freeze
+  ([#421](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/421)). Each now raises an error that names its
+  replacement, the same on SurrealDB 2.x, 3.x and 4.x:
+  - `_table_name: ClassVar[str]` (deprecated since v0.22.0): the `class` statement raises `TypeError`. Use
+    `model_config = SurrealConfigDict(table_name="...")`.
+  - `await qs.live()` returning the live query's uuid (deprecated since v0.20.0): it raises `TypeError` and opens
+    nothing, and `live()` is no longer a coroutine. Use `async with qs.live() as stream:` or
+    `stream = await qs.live().start()`; `stream.live_id` is the uuid.
+  - The `"$$"` filter escape (deprecated since v0.28.1): a filter value starting with `$$` raises `ValueError` before
+    any request. A string filter value is data, so write `"$$admin"` as `"$admin"`, or bind a string that starts with
+    `$$` with `Var("v")` and `variables(v=...)`.
+
+### Notes
+
+- Upgrading: see
+  [the migration note](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/migrating-to-0.50.md#deprecated-forms-removed).
+  A started live stream buffers every notification until it is read, so read `stream` itself rather than only passing
+  its uuid to `subscribe_live()`.
+
+## [0.50.15] - 2026-11-30
+
+### Fixed
+
+- A string given by keyword to a `datetime`, `date`, `timedelta`, `Decimal`, `UUID`, `Duration` or `Range[T]` field is
+  read as the field's type before it is written
+  ([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221)). `merge()` (with and without
+  `server_values=`, `refresh=False` and `tx=`), `bulk_update()` and `update_or_create(defaults=...)` used to store such a
+  string as a string, which a native filter no longer matched and a read could fail to load. They now store the native
+  value on SurrealDB 2.x, 3.x and 4.x, and the instance keeps the validated value also when no row comes back. A string
+  the type cannot read raises `ValueError` naming the field, before any request.
+
+### Notes
+
+- Every other keyword value is sent as given: a value already of the field's type, `None`, a value that is not a
+  `str`, a `SurrealFunc`, a sub-model `dict`, a container (`list[datetime]`), a field of any other type and an
+  undeclared key. `save()`, `update()`, the `atomic_*()` helpers and raw queries are unchanged.
+- Upgrading: rows written as strings by an earlier version stay strings until they are rewritten; see the
+  [upgrade note](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/querying.md#string-values-on-rich-fields).
+
 ## [0.50.14] - 2026-11-28
 
 ### Fixed

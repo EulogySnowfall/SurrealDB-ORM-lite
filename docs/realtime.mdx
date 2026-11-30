@@ -265,11 +265,12 @@ opening a second reader on its uuid and leaving the stream's own buffer to grow.
 `SurrealDBConnectionManager.subscribe_live(live_id)` adds another reader to the same live query
 — useful to fan one subscription out to several consumers, each of which must keep reading.
 
-`await User.objects().live()`, the v0.19.0 way to get the uuid, still works but is deprecated
-(`DeprecationWarning`). The returned stream also behaves as a coroutine for that path, so
-`asyncio.create_task(qs.live())` and `asyncio.run(qs.live())` keep working too. Like a coroutine
-it can be awaited once, and an awaited stream refuses to `start()` (and the reverse): the two
-would be separate subscriptions, and leaving the block would kill only one of them.
+`await User.objects().live()`, the v0.19.0 way to get the uuid, deprecated since v0.20.0, was
+removed: it raises `TypeError` naming the replacements, `async with … .live() as stream:` or
+`stream = await User.objects().live().start()`, and opens nothing (the same stream can still be
+started). Read that `stream`; `stream.live_id` is for `kill()` or for additional `subscribe_live()`
+readers alongside it, never a way to read the live query instead of the stream. A type checker reports it too. `live()` is no longer a coroutine either:
+`asyncio.create_task(qs.live())` and `asyncio.run(qs.live())` raise the event loop's `TypeError`.
 
 `subscribe_live()` is **not** a coroutine: call it without `await`. Buffering starts the moment
 you call it rather than at the first iteration, so a write you make in between is still
