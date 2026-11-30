@@ -160,6 +160,61 @@ clause or the portable form that runs on every line; the
 [migrations guide](migrations.md#surrealdb-4x-changing-a-field-on-a-populated-table) gives both. A `MigrateRows`
 operation is planned for v0.56.0. Outside migrations, `define_table(overwrite=True)` meets the server's own refusal.
 
+## Deprecated forms removed
+
+Three forms deprecated before 0.50 were removed before the Beta API freeze. Each now raises an error that names its
+replacement, where it used to work with a `DeprecationWarning`; the behaviour is the same on every server line.
+
+- `_table_name: ClassVar[str]` (deprecated since v0.22.0): the `class` statement raises `TypeError`. Use
+  `model_config = SurrealConfigDict(table_name="…")`.
+- `await qs.live()` returning the live query's uuid (deprecated since v0.20.0): it raises `TypeError` and opens
+  nothing, and `live()` is no longer a coroutine (`asyncio.create_task(qs.live())` raises too). Use
+  `async with qs.live() as stream:`, or `(await qs.live().start()).live_id` for the uuid that `subscribe_live()` and
+  `kill()` take.
+- The `"$$"` filter escape (deprecated since v0.28.1): a filter value starting with `$$` raises `ValueError` before
+  any request. A string filter value is data, so write `"$$admin"` as `"$admin"`; to compare with a string that does
+  start with `$$`, bind it with `Var("v")` and `variables(v=…)`.
+
+```python
+from typing import ClassVar
+
+from surreal_orm_lite import BaseSurrealModel, SurrealConfigDict, Var
+
+
+class Handle(BaseSurrealModel):
+    model_config = SurrealConfigDict(table_name="handle")  # was: _table_name: ClassVar[str] = "handle"
+
+    id: str | None = None
+    name: str = ""
+
+
+try:
+
+    class OldHandle(BaseSurrealModel):
+        _table_name: ClassVar[str] = "handle"
+
+except TypeError as exc:
+    print(type(exc).__name__, "SurrealConfigDict(table_name='handle')" in str(exc))
+# TypeError True
+
+await Handle(id="a", name="$admin").save()
+await Handle(id="b", name="$$root").save()
+print([h.id for h in await Handle.objects().filter(name="$admin").exec()])  # was: name="$$admin"
+# ['a']
+print([h.id for h in await Handle.objects().filter(name=Var("v")).variables(v="$$root").exec()])
+# ['b']
+try:
+    await Handle.objects().filter(name="$$admin").exec()
+except ValueError as exc:
+    print(type(exc).__name__)
+# ValueError
+try:
+    await Handle.objects().live()
+except TypeError as exc:
+    print(type(exc).__name__, ".live().start()).live_id" in str(exc))
+# TypeError True
+```
+
 ## Staying on SDK 2.0
 
 Pin the SDK 2.0 line, which receives security fixes only: `pip install "surreal-orm-lite<0.50"`. Its last release
