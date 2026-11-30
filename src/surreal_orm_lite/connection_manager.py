@@ -1032,8 +1032,8 @@ class SurrealDBConnectionManager:
         websocket = url.startswith(("ws://", "wss://"))
         policy = _reconnect_policy(cls.__reconnect) if shared and websocket else None
         client: Any = None
-        # The guard the configured credentials ask whether to sign the client in (set once it is installed).
-        guards: list[_client._Guard] = []
+        # The state the configured credentials ask whether to sign the client in (set once it is installed).
+        states: list[_client.ClientState] = []
         try:
             if shared:
                 assert user is not None
@@ -1042,7 +1042,7 @@ class SurrealDBConnectionManager:
                     url,
                     embedded=False,
                     auth=_configured_provider(
-                        user, password, declines=lambda: bool(guards) and guards[0].declines_configured()
+                        user, password, declines=lambda: bool(states) and states[0].declines_configured()
                     ),
                     renew_access=renew_access,
                     reconnect=policy,
@@ -1057,9 +1057,8 @@ class SurrealDBConnectionManager:
                 # Before connect(): from its first event on, the guard follows the client's connection (v0.51.0).
                 # HTTP clients only keep their state.
                 guarded = _client.guard(client, sdk_reconnect=policy is not None, epoch=epoch, dropped=_DROPPED_TEXT, owner=cls)
-                if guarded is not None:
-                    guards.append(guarded)
-                _client.track(client, epoch=epoch, owner=cls, renew_access=renew_access, user=user)
+                tracked = _client.track(client, epoch=epoch, owner=cls, renew_access=renew_access, user=user)
+                states.extend(state for state in (guarded, tracked) if state is not None)
             if embedded:
                 await client.connect()
             # WebSocket connections require explicit connect(); a shared one signs in as the configured user there.
@@ -4759,16 +4758,17 @@ def _configured_provider(
     A function rather than the credentials themselves, so that every sign-in is a fresh one. The closure is the one
     place the client keeps the credentials; its ``repr`` is the function's and holds no password.
 
-    :param declines: asked before the credentials are given: when it answers ``True`` (a WebSocket client that carries
-        another identity the manager put on it, or is being given one: ``_client._Guard.declines_configured``), they
-        are not given and nothing is signed in.
-    :raises _client.ConfiguredSigninDeclined: the credentials were declined.
+    :param declines: asked before the credentials are given: when it answers ``True`` (a client that carries another
+        identity the manager put on it, or is being given one: ``_client.ClientState.declines_configured``), they are
+        not given and nothing is signed in.
+    :raises SurrealDbConnectionError: the credentials were declined (``_client.configured_signin_declined``): retryable,
+        nothing sent.
     """
     credentials: dict[str, Any] = _encoding.encode({"username": user, "password": password})
 
     async def configured_credentials() -> Any:
         if declines is not None and declines():
-            raise _client.ConfiguredSigninDeclined("The client carries another identity than the configured user's.")
+            raise _client.configured_signin_declined()
         return dict(credentials)  # a copy: nothing the SDK does to it reaches the next sign-in
 
     return configured_credentials

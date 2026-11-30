@@ -705,10 +705,37 @@ class ClientState:
         #: The identity the server must confirm for the client: a hashed identity key for a session, or
         #: ``("configured", user)`` for the configured identity.
         self.expected: str | tuple[str, str | None] | None = None
+        #: What the identity calls in progress on the client's own session set (:meth:`claim`): a hashed identity key,
+        #: ``None`` for a sign-out, or :data:`_ANY_IDENTITY` when the server's answer decides it.
+        self._claims: list[object] = []
+        #: The tasks those calls run in, in the same order.
+        self._claimants: list[asyncio.Task[Any] | None] = []
 
     def owner(self) -> "GuardOwner | None":
         """The connection manager that built the client, while it exists."""
         return None if self._owner is None else self._owner()
+
+    @contextlib.contextmanager
+    def claim(self, identity: object) -> Iterator[None]:
+        """An identity call on the client's own session in progress, setting *identity* (:attr:`_claims`): on a
+        WebSocket client, the identity the SDK notes for it is the call's own (:meth:`_Guard.on_auth`). The claim ends
+        when the call returns, in the step the manager stamps what it put on the client."""
+        task = asyncio.current_task()
+        self._claims.append(identity)
+        self._claimants.append(task)
+        try:
+            yield
+        finally:
+            self._claims.remove(identity)
+            self._claimants.remove(task)
+
+    def declines_configured(self) -> bool:
+        """Whether the configured credentials of the shared HTTP client refuse to sign it in now: while it carries a
+        session, or an identity call is in progress on it in another task. Only the configured identity is theirs to
+        put on the client. An identity call's own task is not declined: whatever the configured credentials sign in
+        there is done before that call's own request is sent."""
+        current = asyncio.current_task()
+        return self.kind in ("stored", "unstored") or any(task is not current for task in self._claimants)
 
 
 #: The statement the guard asks the server after a reconnect, to confirm which identity the client's own session runs
@@ -725,10 +752,31 @@ def _is_configured(claims: Any, user: str | None) -> bool:
     return isinstance(claims, dict) and claims.get("ID") == user and not _SCOPE_CLAIMS & claims.keys()
 
 
-class ConfiguredSigninDeclined(Exception):
-    """What the configured credentials of a shared WebSocket client raise when the SDK asks for them while the client
-    carries, or is being given, another identity (:meth:`_Guard.declines_configured`): the SDK then signs nothing in.
-    Internal: never announced to the connection's listeners."""
+#: The text of :func:`configured_signin_declined`.
+_DECLINED = (
+    "The configured user's credentials are not used on a client that carries, or is being given, another identity; "
+    "the request was not sent."
+)
+
+
+def configured_signin_declined() -> SurrealDbConnectionError:
+    """What the configured credentials of a shared client raise when the SDK asks for them while the client carries,
+    or is being given, another identity (:meth:`ClientState.declines_configured`): the SDK then signs nothing in.
+
+    The ORM's public ``SurrealDbConnectionError``, retryable, ``may_have_run=False``: over HTTP, it is what the request
+    that needed the credentials raises, nothing sent, whether the ORM or the application made it. Marked
+    (:func:`is_declined`) so that it is never announced to the connection's listeners.
+    """
+    error = SurrealDbConnectionError(_DECLINED)
+    error.retryable = True
+    error.may_have_run = False
+    error._orm_declined = True  # type: ignore[attr-defined]
+    return error
+
+
+def is_declined(exc: BaseException) -> bool:
+    """Whether *exc* is the configured credentials declining (:func:`configured_signin_declined`)."""
+    return getattr(exc, "_orm_declined", False) is True
 
 
 #: What an identity call claims when the identity it sets is not known before the server answers (a sign-in).
@@ -816,9 +864,6 @@ class _Guard(ClientState):
         #: The last check started, and the generation and count of :attr:`noted` it decides.
         self.check_task: asyncio.Task[None] | None = None
         self._check_round: tuple[int, int] = (-1, -1)
-        #: What the identity calls in progress on the client's own session set (:meth:`claim`): a hashed identity key,
-        #: ``None`` for a sign-out, or :data:`_ANY_IDENTITY` when the server's answer decides it.
-        self._claims: list[object] = []
         #: The checks still running: their own requests go through without waiting for a check.
         self._check_tasks: set[asyncio.Task[None]] = set()
         #: Whether the SDK started a reconnect it has not finished.
@@ -890,7 +935,7 @@ class _Guard(ClientState):
         """The SDK's ``error`` event (a failed reconnect attempt or renewal): announced as an ORM error
         (:func:`event_error`). A sign-in the configured credentials declined (:meth:`declines_configured`) is not an
         error of the connection: it is not announced."""
-        if isinstance(exc, ConfiguredSigninDeclined):
+        if is_declined(exc):
             return
         if self._forwards():
             self._forward("error", event_error(exc))
@@ -918,17 +963,6 @@ class _Guard(ClientState):
             return
         self._noted_keys.append(key)
         self.noted += 1
-
-    @contextlib.contextmanager
-    def claim(self, identity: object) -> Iterator[None]:
-        """An identity call on the client's own session in progress, setting *identity* (:attr:`_claims`): the
-        identity the SDK notes for it is the call's own (:meth:`on_auth`). The claim ends when the call returns, in
-        the step the manager stamps what it put on the client."""
-        self._claims.append(identity)
-        try:
-            yield
-        finally:
-            self._claims.remove(identity)
 
     def declines_configured(self) -> bool:
         """Whether the configured credentials refuse to sign the client in now: while it is connected and carries a
@@ -1127,21 +1161,20 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: 
         _reached_transport.set(True)
 
     client.connect = gated  # type: ignore[method-assign]
-    _claim_identity_calls(client, state)
+    _claim_identity_calls(client, state, held)
     return state
 
 
-def _claim_identity_calls(client: Any, state: _Guard) -> None:
-    """Replace the identity calls of the guarded *client* on the instance, so that each one, on the client's own
-    session, claims the identity it sets while it runs (:meth:`_Guard.claim`): the manager's and the application's
-    alike. The class's method is looked up at each call, with the client held weakly."""
-    held = state._client
+def _claim_identity_calls(client: Any, state: ClientState, held: "weakref.ref[Any]") -> None:
+    """Replace the identity calls of the shared *client* (*held* weakly) on the instance, so that each one, on the
+    client's own session, claims the identity it sets while it runs (:meth:`ClientState.claim`): the manager's and the
+    application's alike. The class's method is looked up at each call."""
 
     def claiming(name: str, session_at: int, identity: Callable[[tuple[Any, ...], dict[str, Any]], object]) -> None:
         async def call(*args: Any, **kwargs: Any) -> Any:
             target = held()
             if target is None:  # pragma: no cover - the caller holds the client
-                raise SurrealDbConnectionError(state.dropped)
+                raise SurrealDbConnectionError("The client is gone.")
             method = getattr(type(target), name)
             session = args[session_at] if len(args) > session_at else kwargs.get("session_id")
             if session is not None:
@@ -1201,6 +1234,7 @@ def track(
         return None
     state = ClientState(epoch=epoch, owner=owner, renew_access=renew_access, user=user)
     client._orm_state = state  # type: ignore[attr-defined]
+    _claim_identity_calls(client, state, weakref.ref(client))
     return state
 
 

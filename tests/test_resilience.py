@@ -2318,7 +2318,7 @@ class TestNotedIdentityUnit:
         errors: list[Any] = []
         SurrealDBConnectionManager.on("error", errors.append)
 
-        client._emit("error", _client.ConfiguredSigninDeclined("declined"))
+        client._emit("error", _client.configured_signin_declined())
         client._emit("error", _sdk.ConnectionUnavailableError("the connection dropped"))
 
         assert [type(error) for error in errors] == [SurrealDbConnectionError]
@@ -2355,8 +2355,50 @@ class TestNotedIdentityUnit:
 
         assert await provider() == {"username": "owner", "password": "pw"}
         declined[0] = True
-        with pytest.raises(_client.ConfiguredSigninDeclined):
+        with pytest.raises(SurrealDbConnectionError) as caught:
             await provider()
+        assert type(caught.value) is SurrealDbConnectionError and _client.is_declined(caught.value)
+        assert caught.value.retryable is True and caught.value.may_have_run is False
+
+    async def test_the_configured_credentials_of_an_http_client_decline_while_it_carries_a_session(self) -> None:
+        client = _http_client()
+        state = _client.track(client, epoch=1, user="owner")
+        assert state is not None
+        assert not state.declines_configured()
+
+        with state.claim(None):
+            assert not state.declines_configured(), "the identity call's own task"
+
+            async def elsewhere() -> bool:
+                return state.declines_configured()
+
+            assert await asyncio.create_task(elsewhere()), "an identity call in progress in another task"
+        assert not state.declines_configured()
+
+        for kind, expected in (("stored", True), ("unstored", True), ("configured", False)):
+            _client.note_identity(client, resilience.IdentityStamp.new("fp", True, kind), ("configured", "owner"))
+            assert state.declines_configured() is expected, kind
+
+    async def test_the_identity_calls_of_an_http_client_claim_while_they_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = _http_client()
+        state = _client.track(client, epoch=1, user="owner")
+        assert state is not None
+        seen: list[Any] = []
+
+        async def recorded(self: Any, *args: Any) -> None:
+            seen.append((list(state._claims), list(state._claimants)))
+
+        for name in ("authenticate", "invalidate", "signin", "signup"):
+            monkeypatch.setattr(type(client), name, recorded)
+        await client.authenticate(_A)
+        await client.invalidate()
+        await client.signin({"user": "u"})
+        await client.signup({"user": "u"})
+
+        task = asyncio.current_task()
+        key = resilience.key_hash(resilience.identity_key(_A))
+        assert seen == [([key], [task]), ([None], [task]), ([_client._ANY_IDENTITY], [task]), ([_client._ANY_IDENTITY], [task])]
+        assert state._claims == [] and state._claimants == []
 
 
 @pytest.mark.usefixtures("scripted")
@@ -3125,13 +3167,13 @@ async def _guarded_table_removed() -> AsyncIterator[None]:
         await SurrealDBConnectionManager.unset_connection()
 
 
-def _sdk_renews_during_authenticate(monkeypatch: pytest.MonkeyPatch, client: Any, *, settle: bool) -> list[Any]:
-    """Start the SDK's own renewal of the WebSocket *client*'s configured identity while the next identity call of
-    the manager is on its way; with *settle*, the call returns once the renewal ended. The renewals started."""
+def _sdk_activity_around_identity_call(monkeypatch: pytest.MonkeyPatch, client: Any, *, settle: bool) -> list[Any]:
+    """The SDK keeps the WebSocket *client*'s configured identity up to date while the manager's next identity call
+    runs; with *settle*, the call returns once the SDK is done. The SDK's tasks."""
     started: list[Any] = []
     authenticate = client.authenticate
 
-    async def renewing(token: str, *args: Any, **kwargs: Any) -> None:
+    async def identity_call(token: str, *args: Any, **kwargs: Any) -> None:
         monkeypatch.setattr(client, "authenticate", authenticate)
         call = asyncio.ensure_future(authenticate(token, *args, **kwargs))
         await asyncio.sleep(0)
@@ -3142,49 +3184,61 @@ def _sdk_renews_during_authenticate(monkeypatch: pytest.MonkeyPatch, client: Any
         if settle:
             await started[-1]
 
-    monkeypatch.setattr(client, "authenticate", renewing)
+    monkeypatch.setattr(client, "authenticate", identity_call)
     return started
 
 
-def _sdk_http_renews_during_authenticate(monkeypatch: pytest.MonkeyPatch, client: Any) -> list[Any]:
-    """Make the HTTP *client*'s configured token due for renewal, and send a request, while the next identity call of
-    the manager is on its way: the SDK renews the configured identity for that request, and is given the configured
-    credentials once that call returned. What happened, in order."""
+def _sdk_http_activity_around_identity_call(monkeypatch: pytest.MonkeyPatch, client: Any, *, raw: bool) -> list[Any]:
+    """The SDK keeps the HTTP *client*'s configured identity up to date while the manager's next identity call runs,
+    and a request is made on the client meanwhile: by the application on the SDK client with *raw*, else by the ORM.
+    What that request answered, or the ``SurrealDbConnectionError`` it raised."""
     import surrealdb.connections.async_http as sdk_http
 
-    answers: list[Any] = []
+    outcome: list[Any] = []
     authenticate = client.authenticate
     renewal_due = sdk_http.renewal_due
     credentials = client._auth_provider
     returned = asyncio.Event()
 
-    async def given_once_returned() -> Any:
+    async def up_to_date() -> Any:
         given = await credentials()
         await returned.wait()
-        answers.append("credentials given")
         return given
 
-    async def renewing(token: str, *args: Any, **kwargs: Any) -> None:
+    async def identity_call(token: str, *args: Any, **kwargs: Any) -> None:
         monkeypatch.setattr(client, "authenticate", authenticate)
         configured = client.token
-        monkeypatch.setattr(client, "_auth_provider", given_once_returned)
+        monkeypatch.setattr(client, "_auth_provider", up_to_date)
         call = asyncio.ensure_future(authenticate(token, *args, **kwargs))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         monkeypatch.setattr(sdk_http, "renewal_due", lambda held: held == configured)
-        other = asyncio.ensure_future(_client.query(client, "RETURN 1;"))
+
+        async def request() -> Any:
+            return await (client.query("RETURN 1;") if raw else _client.query(client, "RETURN 1;"))
+
+        meanwhile = asyncio.ensure_future(request())
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         try:
             await call
             returned.set()
-            answers.append(await other)
+            try:
+                outcome.append(await meanwhile)
+            except SurrealDbConnectionError as exc:
+                outcome.append(exc)
         finally:
             monkeypatch.setattr(sdk_http, "renewal_due", renewal_due)
             monkeypatch.setattr(client, "_auth_provider", credentials)
 
-    monkeypatch.setattr(client, "authenticate", renewing)
-    return answers
+    monkeypatch.setattr(client, "authenticate", identity_call)
+    return outcome
+
+
+def _not_sent(error: Any) -> bool:
+    """Whether *error* is the ``SurrealDbConnectionError`` of a request that was not sent: retryable, and the ORM's
+    public class itself."""
+    return type(error) is SurrealDbConnectionError and error.retryable is True and error.may_have_run is False
 
 
 @pytest.mark.usefixtures("no_session")
@@ -3201,12 +3255,12 @@ class TestIdentityBetweenReconnectsE2E:
             await _define_guarded_table(client)
             errors: list[Any] = []
             SurrealDBConnectionManager.on("error", errors.append)
-            renewals = _sdk_renews_during_authenticate(monkeypatch, client, settle=settle)
+            activity = _sdk_activity_around_identity_call(monkeypatch, client, settle=settle)
 
             record = await _record_user(store=store)
-            await asyncio.gather(*renewals)
+            await asyncio.gather(*activity)
 
-            assert len(renewals) == 1
+            assert len(activity) == 1
             assert record is not None and record != "root"
             assert await _client.query(client, _WHO) == [record, _EXCHANGE_ACCESS]
             assert await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};") == []
@@ -3219,12 +3273,47 @@ class TestIdentityBetweenReconnectsE2E:
     ) -> None:
         async with _guarded_table_removed(), _exchange_server("http") as (_proxy, client, _refreshable):
             await _define_guarded_table(client)
-            answers = _sdk_http_renews_during_authenticate(monkeypatch, client)
+            outcome = _sdk_http_activity_around_identity_call(monkeypatch, client, raw=False)
+
+            record = await _record_user(store=store)
+
+            assert record is not None and record != "root"
+            assert await _client.query(client, _WHO) == [record, _EXCHANGE_ACCESS]
+            assert await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};") == []
+            assert await SurrealDBConnectionManager.get_client() is client
+            [meanwhile] = outcome
+            assert _not_sent(meanwhile), "a request that needed the configured credentials is not sent"
+
+    @pytest.mark.parametrize("store", [True, False], ids=["store", "no-store"])
+    async def test_a_raw_request_runs_under_the_identity_put_on_the_http_client(
+        self, monkeypatch: pytest.MonkeyPatch, store: bool
+    ) -> None:
+        """A request the application makes itself on the ``get_client()`` client too."""
+        async with _guarded_table_removed(), _exchange_server("http") as (_proxy, client, _refreshable):
+            await _define_guarded_table(client)
+            outcome = _sdk_http_activity_around_identity_call(monkeypatch, client, raw=True)
             email = f"{uuid4().hex}@example.test"
+
             await SurrealDBConnectionManager.signup(
                 access=_EXCHANGE_ACCESS, variables={"email": email, "pass": _EXCHANGE_PASSWORD}, store=store
             )
-            assert answers == ["credentials given", 1]
+            raw = await SurrealDBConnectionManager.get_client()
+
+            assert raw is client
+            assert await raw.query(f"SELECT * FROM {_GUARDED_TABLE};") == [[]]
+            [[record, access]] = await raw.query(_WHO)
+            assert record is not None and access == _EXCHANGE_ACCESS
+            [meanwhile] = outcome
+            assert _not_sent(meanwhile), "a request that needed the configured credentials is not sent"
+
+    @pytest.mark.parametrize("store", [True, False], ids=["store", "no-store"])
+    async def test_an_http_client_that_carries_a_session_never_sends_the_configured_token(self, store: bool) -> None:
+        """Whatever puts the configured identity's token back on the client, an ORM request does not run under it."""
+        async with _guarded_table_removed(), _exchange_server("http") as (_proxy, client, _refreshable):
+            await _define_guarded_table(client)
+            configured = client.token
+            record = await _record_user(store=store)
+            client.token = configured
 
             if not store:
                 # Nothing keeps a store=False token: the identity is lost, and nothing runs under another one.
@@ -3232,10 +3321,8 @@ class TestIdentityBetweenReconnectsE2E:
                     await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};")
                 assert str(caught.value) == _lost_identity_text()
                 return
-            record, access = await _client.query(client, _WHO)
-            assert record is not None and access == _EXCHANGE_ACCESS
+            assert await _client.query(client, _WHO) == [record, _EXCHANGE_ACCESS]
             assert await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};") == []
-            assert await SurrealDBConnectionManager.get_client() is client
 
     async def test_a_raw_authenticate_on_an_http_client_is_not_undone(self) -> None:
         async with _exchange_server("http") as (_proxy, client, _refreshable):
