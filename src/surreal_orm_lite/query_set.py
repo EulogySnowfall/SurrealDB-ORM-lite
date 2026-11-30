@@ -117,12 +117,15 @@ def _bulk_create_arguments(arguments: Mapping[str, Any]) -> None:
 
 def _bulk_update_arguments(arguments: Mapping[str, Any]) -> None:
     """:meth:`QuerySet.bulk_update`'s argument checks, for ``invalidates(refuse_args=…)`` (#320), in this order: a
-    value that is a subquery (v0.27.0), then a computed field or an edge endpoint among the fields to write."""
+    value that is a subquery (v0.27.0), a computed field or an edge endpoint among the fields to write, then a ``str``
+    a rich field cannot read (#221)."""
     values: Mapping[str, Any] = arguments["kwargs"]
     for field, value in values.items():
         if _subquery.subquery_of(value) is not None:
             raise ValueError(_subquery.value_written(field))
-    arguments["self"].model._reject_computed_writes(values, "bulk_update()")
+    model = arguments["self"].model
+    model._reject_computed_writes(values, "bulk_update()")
+    model._typed_keywords(values, "bulk_update()")
 
 
 def _patch_arguments(arguments: Mapping[str, Any]) -> None:
@@ -2967,16 +2970,21 @@ class QuerySet:
         Returns:
             The number of updated records (``0`` inside a buffered transaction, whose statements run at commit).
 
-        The materialized view, a queryset read ``as_of()``, then a subquery value and a computed field or an edge
-        endpoint among the fields are refused in this order, before any request and before the table is noted on the
-        ``objects(tx=…)`` transaction or put in flight: a refused call leaves the transaction as it was and drops no
-        cached read (#320).
+        A ``str`` given for a top-level ``datetime``, ``date``, ``timedelta``, ``Duration``, ``Decimal``, ``UUID`` or
+        ``Range[T]`` field is validated as that type and written as the native value (#221,
+        :meth:`~surreal_orm_lite.model_base.BaseSurrealModel._typed_keywords`); every other value is written as given.
+
+        The materialized view, a queryset read ``as_of()``, then a subquery value, a computed field or an edge
+        endpoint among the fields and a ``str`` a rich field cannot read are refused in this order, before any request
+        and before the table is noted on the ``objects(tx=…)`` transaction or put in flight: a refused call leaves the
+        transaction as it was and drops no cached read (#320).
 
         Raises:
             TypeError: the model is a materialized view (v0.32.0), before any request.
             SurrealDbError: the queryset reads ``as_of()``, before any request.
             ValueError: a value is a ``Subquery`` or a QuerySet (v0.27.0), before any request: filter with it, and
-                pass the value to write; a field is a computed field or an edge endpoint.
+                pass the value to write; a field is a computed field or an edge endpoint; a ``str`` the type of its
+                rich field cannot read (#221), naming the field.
 
         Example::
 
@@ -2985,8 +2993,9 @@ class QuerySet:
         """
         if not kwargs:
             return 0
-        # A sub-model dict or instance is assigned whole, its keys those save() writes (#218).
-        values = self.model._assigned_values(kwargs)
+        # A str given for a rich field is written as that field's type (#221). A sub-model dict or instance is
+        # assigned whole, its keys those save() writes (#218).
+        values = self.model._assigned_values(self.model._typed_keywords(kwargs, "bulk_update()"))
 
         def compile_statement(compiler: SubqueryCompiler) -> tuple[str, dict[str, Any]]:
             where_clause, where_vars = self._write_where(compiler)
@@ -3122,7 +3131,7 @@ class QuerySet:
             column = self.model.to_db_field(field_name)
             if isinstance(value, str) and column in field_types:
                 # Read as the rich field's type, as the lookup's WHERE read it (#220), so merge() and the create
-                # write the native value the lookup found, never the string (#221: a write keeps a str as it is).
+                # write the native value the lookup found, never the string.
                 value = _typed_filter_value(value, column, lookup, field_types)
             payload[field_name] = value
         return payload
@@ -3376,6 +3385,11 @@ class QuerySet:
         ``SurrealDbError`` (unless the model sets ``extra="allow"``), and a missing required
         field raises ``ValidationError`` at construction.
 
+        A ``str`` in ``defaults`` for a top-level ``datetime``, ``date``, ``timedelta``, ``Duration``,
+        ``Decimal``, ``UUID`` or ``Range[T]`` field is validated as that type before the lookup, so the
+        update writes the native value, as ``merge()`` does (#221); one the type cannot read raises
+        ``ValueError`` naming the field, before any request.
+
         On an edge model (v0.22.0) the endpoints are lookup criteria, never data:
         ``update_or_create(in_=a, out=b, defaults={"weight": 3})`` finds or relates ``a -> b``
         and writes ``weight``. ``defaults`` naming an endpoint (``in_``/``in``/``out``) raises
@@ -3420,6 +3434,8 @@ class QuerySet:
             raise SurrealDbError("update_or_create() requires at least one lookup criteria.")
         defaults = defaults or {}
         self.model._reject_endpoint_writes(defaults, "update_or_create(defaults=)")
+        # A str default for a rich field is written as that field's type, refused before the lookup if unreadable (#221).
+        defaults = self.model._typed_keywords(defaults, "update_or_create(defaults=)")
         matches = await self._lookup_matches(criteria)
         if len(matches) > 1:
             raise SurrealDbError("update_or_create() matched multiple records; the lookup criteria are not unique.")

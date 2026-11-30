@@ -28,6 +28,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A started live stream buffers every notification until it is read, so read `stream` itself rather than only passing
   its uuid to `subscribe_live()`.
 
+## [0.50.15] - 2026-11-30
+
+### Fixed
+
+- A string given by keyword to a `datetime`, `date`, `timedelta`, `Decimal`, `UUID`, `Duration` or `Range[T]` field is
+  read as the field's type before it is written
+  ([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221)). `merge()` (with and without
+  `server_values=`, `refresh=False` and `tx=`), `bulk_update()` and `update_or_create(defaults=...)` used to store such a
+  string as a string, which a native filter no longer matched and a read could fail to load. They now store the native
+  value on SurrealDB 2.x, 3.x and 4.x, and the instance keeps the validated value also when no row comes back. A string
+  the type cannot read raises `ValueError` naming the field, before any request.
+
+### Notes
+
+- Every other keyword value is sent as given: a value already of the field's type, `None`, a value that is not a
+  `str`, a `SurrealFunc`, a sub-model `dict`, a container (`list[datetime]`), a field of any other type and an
+  undeclared key. `save()`, `update()`, the `atomic_*()` helpers and raw queries are unchanged.
+- Upgrading: rows written as strings by an earlier version stay strings until they are rewritten; see the
+  [upgrade note](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/querying.md#string-values-on-rich-fields).
+
 ## [0.50.14] - 2026-11-28
 
 ### Fixed

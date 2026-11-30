@@ -111,6 +111,7 @@ from .utils import (
     merge_extra_vars,
     replace_content,
     rich_filter_type,
+    rich_write_type,
     statement_rows,
     user_namespace,
     validate_alias_name,
@@ -141,6 +142,8 @@ _SERVER_FIELDS: dict[type, frozenset[str]] = {}
 _READ_KINDS: dict[type, dict[str, str]] = {}
 # The rich fields a str filter value is read as (#220, ``BaseSurrealModel._filter_types``), by column.
 _FILTER_TYPES: dict[type, dict[str, tuple[str, type]]] = {}
+# The rich fields a str keyword write is validated as (#221, ``BaseSurrealModel._write_types``), by Python name.
+_WRITE_TYPES: dict[type, dict[str, tuple[str, TypeAdapter[Any]]]] = {}
 # The fields a write sync validates (#228): their annotations (``BaseSurrealModel._sync_fields``) and
 # the adapters built from them on first use, ``None`` for one that cannot be built (``_sync_adapter``).
 _SYNC_FIELDS: dict[type, dict[str, Any]] = {}
@@ -989,10 +992,12 @@ def _update_arguments(arguments: Mapping[str, Any]) -> None:
 
 
 def _merge_arguments(arguments: Mapping[str, Any]) -> None:
-    """``merge()``: a computed field or an edge endpoint among the fields, the ``server_values``/``extra_vars`` pair,
-    a computed field or an endpoint among the server values, then an instance without an id."""
+    """``merge()``: a computed field or an edge endpoint among the fields, a ``str`` a rich field cannot read (#221),
+    the ``server_values``/``extra_vars`` pair, a computed field or an endpoint among the server values, then an
+    instance without an id."""
     instance, data, server_values = arguments["self"], arguments["data"], arguments["server_values"]
     instance._reject_computed_writes(data, "merge()")
+    instance._typed_keywords(data, "merge()")
     instance._validate_server_values(server_values, arguments["extra_vars"])
     if server_values:
         instance._reject_computed_writes(server_values, "merge(server_values=)")
@@ -2840,6 +2845,74 @@ class BaseSurrealModel(BaseModel):
         return types
 
     @classmethod
+    def _write_types(cls) -> dict[str, tuple[str, TypeAdapter[Any]]]:
+        """Return the rich fields a ``str`` keyword write is validated as, by Python name, cached per class (#221).
+
+        ``{"at": ("datetime", TypeAdapter(datetime)), "slot": ("Range", TypeAdapter(Range[int]))}``: each top-level
+        field but ``id`` declared with a type of :func:`~surreal_orm_lite.utils.rich_write_type` (``datetime``,
+        ``date``, ``timedelta``, ``Decimal``, ``UUID``, ``Duration`` or ``Range[T]``, ``Optional`` and ``Annotated``
+        stripped), with the type's name for the error message and an adapter of that type alone: never the whole
+        model, nor the field's own constraints or validators. A type Pydantic cannot build an adapter for is left out.
+        A model without such a field gets ``{}``. Cached once Pydantic has completed the class, like
+        :meth:`_filter_types`; never mutate the returned dict.
+        """
+        cached = _WRITE_TYPES.get(cls)
+        if cached is not None:
+            return cached
+        types: dict[str, tuple[str, TypeAdapter[Any]]] = {}
+        for name, info in cls.model_fields.items():
+            kind = rich_write_type(info.annotation)
+            if kind is None or name == "id":
+                continue
+            try:
+                adapter: TypeAdapter[Any] = TypeAdapter(kind)
+            except Exception:
+                continue
+            types[name] = (getattr(kind, "__name__", None) or str(kind), adapter)
+        if cls.__pydantic_complete__:
+            _WRITE_TYPES[cls] = types
+        return types
+
+    @classmethod
+    def _typed_keywords(cls, data: Mapping[str, Any], context: str) -> dict[str, Any]:
+        """*data*, a keyword write, with each ``str`` given for a rich field validated as that field's type (#221).
+
+        A key naming a field of :meth:`_write_types`, by its Python name or by its column, whose value is a ``str``
+        gets the value Pydantic reads from it as the bare type: ISO 8601 text or a Unix time for a ``datetime``, an
+        ISO date for a ``date``, ISO 8601 (``"PT1H"``) or ``"HH:MM:SS"`` for a ``timedelta``, SurrealQL duration text
+        (``"1h30m"``) for a ``Duration``, a finite number for a ``Decimal``, a hexadecimal uuid for a ``UUID`` and the
+        SurrealQL range text (``"1..5"``) for a ``Range[T]``. Every other value is kept, the very object: ``None``, a
+        value that is no ``str`` (a ``float`` on a ``Decimal`` field stays a float), a ``SurrealFunc``, a sub-model
+        ``dict`` (#218) and any key of another field or of no field. Before #221 such a string was stored as a
+        string, which a native filter no longer matched (#220) and a read could fail to load.
+
+        Raises:
+            ValueError: a ``str`` the field's type cannot read, naming *context* (``"merge()"``…), the field (its
+                Python name) and the type, before anything is sent.
+        """
+        typed = dict(data)
+        types = cls._write_types()
+        if not types:
+            return typed
+        for key, value in data.items():
+            if not isinstance(value, str):
+                continue
+            name = cls._field_named(key)
+            entry = types.get(name) if name is not None else None
+            if entry is None:
+                continue
+            kind, adapter = entry
+            try:
+                typed[key] = adapter.validate_python(value)
+            except pydantic.ValidationError as exc:
+                reason = exc.errors()[0]["msg"]
+                raise ValueError(
+                    f"{context}: the value {value!r} given for '{name}' is not a valid {kind}: {reason}. Pass a "
+                    f"{kind}, or a string a {kind} field reads."
+                ) from None
+        return typed
+
+    @classmethod
     def _sync_fields(cls) -> dict[str, Any]:
         """Return the fields a write sync validates, by Python name, cached per class (#228, #261).
 
@@ -4492,12 +4565,21 @@ class BaseSurrealModel(BaseModel):
         whole (``SET``), as before, with the keys ``save()`` writes. A model whose sub-models
         read and write their fields by name only sends ``data`` as given.
 
-        A computed field or an edge endpoint in ``data`` (``ValueError``), an invalid
-        ``server_values``/``extra_vars`` pair (``ValueError``/``TypeError``), a computed field or an
-        endpoint in ``server_values`` (``ValueError``) and a missing id (``SurrealDbError``) are
-        refused in this order, before any signal or request and before the model's table is noted
-        on ``tx``, which a refused call leaves as it was (#320).
+        **Rich fields** (#221). A ``str`` given for a top-level ``datetime``, ``date``, ``timedelta``,
+        ``Duration``, ``Decimal``, ``UUID`` or ``Range[T]`` field (also ``X | None`` and ``Annotated``) is
+        validated as that type alone and written, then held by the instance, as the native value, with or
+        without ``refresh``, ``server_values`` or ``tx``: ``merge(at="2026-01-01T00:00:00Z")`` stores a
+        ``datetime``. Every other value is sent as given (:meth:`_typed_keywords`).
+
+        A computed field or an edge endpoint in ``data`` (``ValueError``), a ``str`` a rich field
+        cannot read (``ValueError`` naming the field), an invalid ``server_values``/``extra_vars``
+        pair (``ValueError``/``TypeError``), a computed field or an endpoint in ``server_values``
+        (``ValueError``) and a missing id (``SurrealDbError``) are refused in this order, before any
+        signal or request and before the model's table is noted on ``tx``, which a refused call
+        leaves as it was (#320).
         """
+        # A str given for a rich field is written as that field's type, and held by the instance (#221).
+        data = self._typed_keywords(data, "merge()")
         if server_values:
             return await self._merge_server(tx, server_values, extra_vars, data, refresh)
 

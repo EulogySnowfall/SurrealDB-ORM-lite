@@ -354,17 +354,20 @@ Everything else is sent as before: a `str` starting with `$` (data, see
 `list[datetime]`, `datetime | str` and `Range[datetime]`: pass native values there. A `Q` compiled on its own
 (`Q(...).to_sql()`) knows no model and binds its strings as they are.
 
-**Upgrading: rows stored as strings.** Keyword writes are not validated against the field yet
-([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221)): `merge()`, `bulk_update()` and the
-`atomic_*()` helpers still store a string given for a typed column as a string, and so does a raw query. Such a row
-matched a string lookup by type order and no longer does (a native value never matched it). Pass native values
-(`datetime`, `timedelta`, `Duration`, `Decimal`, `UUID`) to these writes, and convert each column already holding
-strings once, with the cast of its type (`<datetime>`, `<duration>`, `<decimal>` or `<uuid>`; a
-`date` column is a `<datetime>`), measured on SurrealDB 2.7.0, 3.3.5 and 4.0.1:
+**Upgrading: rows stored as strings.** Before v0.50.15, `merge()`, `bulk_update()` and `update_or_create(defaults=...)`
+stored a string given for a typed column as a string; since v0.50.15 they write it as the field's type
+([#221](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/221), see
+[Strings in keyword writes](fields.md#strings-in-keyword-writes)). The `atomic_*()` helpers and a raw query still send a
+string as it is. Such a row matched a string lookup by type order and no longer does (a native value never matched
+it). Convert each column already holding strings once, with the cast of its type (`<datetime>`, `<duration>`,
+`<decimal>` or `<uuid>`; a `date` column is a `<datetime>`), measured on SurrealDB 2.7.0, 3.3.5 and 4.0.1:
 
 ```surql
 UPDATE (SELECT VALUE id FROM event WHERE at.is_string()) SET at = <datetime> at;
 ```
+
+Each statement runs in its own transaction: one string the cast cannot read makes its statement fail and convert
+nothing in that column, so fix or clear that row and run the statement again.
 
 ### Fields ending in an underscore
 
