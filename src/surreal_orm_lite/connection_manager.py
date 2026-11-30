@@ -153,6 +153,8 @@ _ANY: Final = _Any.ANY
 _RENEWAL_INTERRUPTED = "The renewal of the stored session was interrupted; the stored session is kept."
 #: What a renewal waiting on a revocation of the stored refresh token raises once it is revoked.
 _REVOKED_TEXT = "The stored refresh token was revoked; there is none left to renew the session with."
+#: What a renewal raises when another identity's session was stored instead of the one it renews.
+_RENEWAL_SUPERSEDED_TEXT = "The stored session was not renewed: another session was stored meanwhile (signin or authenticate)."
 
 
 async def _read_function_signature(client: Any, function: str) -> tuple[str, ...]:
@@ -1411,13 +1413,13 @@ class SurrealDBConnectionManager:
             except Exception as exc:
                 if is_connection_failure(exc, client) or isinstance(exc, SurrealDbConnectionError):
                     return _client.Undecided.NO_DECISION
-                if state.stamp != start:
+                if cls._guard_moved(state, start):
                     return _client.Undecided.START_OVER
                 outcome = await cls._renew_on_client(client, stored, exc)
                 if isinstance(outcome, _client.Undecided):
                     return outcome
                 if isinstance(outcome, tuple):
-                    if state.stamp != start:
+                    if cls._guard_moved(state, start):
                         return _client.Undecided.START_OVER
                     # Forgotten while it still is the session the server refused: a pair rotated since stays.
                     cls._forget_refused(outcome[0])
@@ -1426,7 +1428,7 @@ class SurrealDBConnectionManager:
                     refused.__cause__ = outcome[1]
                     return refused
                 access = outcome
-            if state.stamp != start:
+            if cls._guard_moved(state, start):
                 return _client.Undecided.START_OVER
             # In the step the identity call returned: the guard never sees it next to an older stamp.
             cls._stamp_identity(client, replayable=True, kind="stored", access=access)
@@ -1440,6 +1442,14 @@ class SurrealDBConnectionManager:
 
     @classmethod
     @_routed("current")
+    def _guard_moved(cls, state: _client.ClientState, start: IdentityStamp | None) -> bool:
+        """Whether, since the post-reconnect check read *start*, the manager stamped the client again or the
+        connection's identity changed (another session stored, or none, on any event loop): the check then starts
+        over (:attr:`~._client.Undecided.START_OVER`), and finds the client superseded when its identity moved."""
+        return state.stamp != start or (start is not None and start.fingerprint != cls._replay_identity())
+
+    @classmethod
+    @_routed("current")
     async def _renew_on_client(
         cls, client: Any, stored: AuthTokens, refusal: BaseException
     ) -> str | tuple[str, BaseException] | _client.Undecided:
@@ -1448,7 +1458,9 @@ class SurrealDBConnectionManager:
 
         :return: the access token *client* now carries; or the access token the server refused last and why, when
             nothing more can be done (no refresh token, renewal refused or revoked, new token refused); or
-            :attr:`~._client.Undecided.NO_DECISION` when a connection failed (the stored session is kept).
+            :attr:`~._client.Undecided.NO_DECISION` when a connection failed (the stored session is kept); or
+            :attr:`~._client.Undecided.START_OVER` when the stored session is no longer *stored*'s identity once
+            renewed: nothing is put on *client*.
         """
         if not (cls.__renew_access and stored.refresh is not None and _renews_sessions(client)):
             return stored.access, refusal
@@ -1458,6 +1470,8 @@ class SurrealDBConnectionManager:
             return _client.Undecided.NO_DECISION
         except Exception as exc:
             return stored.access, exc
+        if not (_same_identity(renewed.access, stored.access) and cls._stores_identity(stored.access)):
+            return _client.Undecided.START_OVER
         try:
             await client.authenticate(renewed.access)
         except Exception as exc:
@@ -1552,16 +1566,22 @@ class SurrealDBConnectionManager:
         (:meth:`_renew_stored`, 3.x); otherwise another task renewed it already. Without a stored refresh token, or
         once the stored session is another identity, the request is not made again and the session is kept.
 
+        Every await is followed by the same check as before it: *client*'s stamp unchanged and the stored session
+        still the identity the request was made for. Another identity call meanwhile (``signin``, ``authenticate``,
+        ``invalidate``, ``clear_session``, on any event loop) wins: the request is not made again, nothing is stamped,
+        and the token put on *client* by this call is taken back when nobody set another one since.
+
         :return: *client*, carrying the stored access token, or ``None``.
         :raises SurrealDbConnectionError: *refused*, raised from the renewal's ``SurrealDbAuthenticationError`` (no
-            refresh token left, refused, revoked) or from the server refusing the renewed token; or the renewal's own
-            connection error, ``may_have_run=False`` (a 401 means nothing ran).
+            refresh token left, refused, revoked, another session stored meanwhile) or from the server refusing the
+            renewed token; or the renewal's own connection error, ``may_have_run=False`` (a 401 means nothing ran).
         """
         stored = cls._stored()
         if stored is None or stored.refresh is None or not _renews_sessions(client):
             return None
         if state.expected != key_hash(identity_key(stored.access)):
             return None  # another identity is stored now: the request was made for the previous one
+        start = state.stamp
         access = stored.access
         if access == getattr(client, "token", None):
             try:
@@ -1571,14 +1591,18 @@ class SurrealDBConnectionManager:
             except SurrealDbConnectionError as exc:
                 exc.may_have_run = False
                 raise
+            if state.stamp != start or not (_same_identity(access, stored.access) and cls._stores_identity(access)):
+                return None
         # See authenticate(): the SDK's HTTP client stamps the token before sending; a refusal puts it back.
         previous = getattr(client, "token", None)
         try:
             await client.authenticate(access)
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                client.token = previous
+            _put_back(client, access, previous)
             raise refused from exc
+        if state.stamp != start or not cls._stores_identity(access):
+            _put_back(client, access, previous)
+            return None
         cls._stamp_identity(client, replayable=True, kind="stored", access=access)
         return client
 
@@ -3095,6 +3119,28 @@ class SurrealDBConnectionManager:
 
     @classmethod
     @_routed("current")
+    def _stores_identity(cls, access: str) -> bool:
+        """Whether the stored session is, right now, the identity the token *access* stands for (by identity key: a
+        token renewed since counts as the same)."""
+        stored = cls._stored()
+        return stored is not None and _same_identity(stored.access, access)
+
+    @staticmethod
+    def _renewal_outcome(spent: AuthTokens, stored: AuthTokens | None) -> AuthTokens:
+        """What a renewal of *spent* hands back once the stored session is *stored* instead (renewed by another task,
+        or set by an identity call while the exchange ran): *stored*, while it can be renewed and still is the
+        identity *spent* stood for — never a pair that is not stored, nor another identity's.
+
+        :raises SurrealDbAuthenticationError: no refresh token is stored, or another identity's session is.
+        """
+        if stored is None or stored.refresh is None:
+            raise SurrealDbAuthenticationError("No refresh token is stored to renew the session with.")
+        if not _same_identity(stored.access, spent.access):
+            raise SurrealDbAuthenticationError(_RENEWAL_SUPERSEDED_TEXT)
+        return stored
+
+    @classmethod
+    @_routed("current")
     def _set_stored(
         cls,
         new: AuthTokens | None,
@@ -3150,22 +3196,24 @@ class SurrealDBConnectionManager:
         Single-flight per connection, across event loops and threads: while a renewal runs, every other caller waits
         for its outcome instead of spending the token again. When the stored pair is no longer *spent* (renewed
         meanwhile), it is returned without any exchange. The exchange runs on a short-lived anonymous client, so no
-        shared client ever holds the new refresh token; its outcome is stored with a compare-and-set on *spent*.
+        shared client ever holds the new refresh token; its outcome is stored with a compare-and-set on *spent*. When
+        that fails (an identity call stored a session while the exchange ran), the pair stored then is handed back,
+        as when it was renewed meanwhile (:meth:`_renewal_outcome`): never the exchange's pair, which was not stored.
 
         :param spent: the stored pair to renew.
-        :return: the stored pair after the renewal.
-        :raises SurrealDbAuthenticationError: no refresh token is stored (or the session was forgotten); the server
-            refused the token (the refresh token is then forgotten, unless the stored session changed meanwhile); the
-            server cannot renew a session (SurrealDB 2.x: the SDK's error is the ``__cause__``; the session is kept).
+        :return: the stored pair after the renewal, always of the identity *spent* stood for.
+        :raises SurrealDbAuthenticationError: no refresh token is stored (or the session was forgotten); another
+            identity's session is stored (a ``signin`` or an ``authenticate`` before or during the exchange); the
+            server refused the token (the refresh token is then forgotten, unless the stored session changed
+            meanwhile); the server cannot renew a session (SurrealDB 2.x: the SDK's error is the ``__cause__``; the
+            session is kept).
         :raises SurrealDbConnectionError: the exchange could not reach the server or lost its answer; the session is
             kept (the server may or may not have spent the token: the next use finds out).
         """
         with cls.__session_lock:
             stored = cls._stored()
             if stored != spent:
-                if stored is None or stored.refresh is None:
-                    raise SurrealDbAuthenticationError("No refresh token is stored to renew the session with.")
-                return stored
+                return cls._renewal_outcome(spent, stored)
             if spent.refresh is None:
                 raise SurrealDbAuthenticationError("No refresh token is stored to renew the session with.")
             pending: concurrent.futures.Future[AuthTokens] | None = cls.__renewing
@@ -3204,7 +3252,9 @@ class SurrealDBConnectionManager:
             if not access:
                 raise SurrealDbAuthenticationError("The server returned no access token for the renewal.")
             renewed = AuthTokens(access, getattr(answer, "refresh", None))
-            cls._set_stored(renewed, expected=spent, ending=renewal)
+            if not cls._set_stored(renewed, expected=spent, ending=renewal):
+                # Stored meanwhile by an identity call: what the waiters get is what is stored, or why not.
+                renewed = cls._renewal_outcome(spent, cls._stored())
             renewal.set_result(renewed)
             return renewed
         except BaseException as exc:
@@ -3271,7 +3321,8 @@ class SurrealDBConnectionManager:
             a system user, an access method without ``WITH REFRESH``, :meth:`revoke_tokens`), on SurrealDB 2.x (no
             refresh tokens: the SDK's error is the ``__cause__``) and on an embedded URL. When the server refuses the
             token: the refresh token is then forgotten (:meth:`get_refresh_token` returns ``None``, the access token
-            stays), unless another task or event loop rotated the pair meanwhile.
+            stays), unless another task or event loop rotated the pair meanwhile. When another identity's session was
+            stored while the renewal ran (:meth:`signin`, :meth:`authenticate`): that session stays.
         :raises SurrealDbConnectionError: the exchange could not reach the server or lost its answer; the stored
             session is kept (the next use finds out whether the token was spent).
         """
@@ -3294,13 +3345,16 @@ class SurrealDBConnectionManager:
         try:
             await client.authenticate(stored.access)
         except Exception as exc:
-            with contextlib.suppress(Exception):
-                client.token = previous
+            _put_back(client, stored.access, previous)
             logger.warning(
                 "This event loop's SurrealDB connection could not take the new access token (%s); it keeps the "
                 "previous one until it expires.",
                 type(exc).__name__,
             )
+            return
+        if cls._identity_of(client) != stamp or not cls._stores_identity(stored.access):
+            # Another identity call landed meanwhile: what it put on the client stays.
+            _put_back(client, stored.access, previous)
             return
         cls._stamp_identity(client, replayable=True, kind="stored", access=stored.access)
 
@@ -4664,6 +4718,21 @@ def _renews_sessions(client: Any) -> bool:
         return bool(probe(Features.REFRESH_TOKENS))
     except Exception:
         return True
+
+
+def _same_identity(first: str, second: str) -> bool:
+    """Whether the tokens *first* and *second* stand for the same identity (:func:`~.resilience.identity_key`): a
+    renewed token of the same user, access method, namespace and database does."""
+    return key_hash(identity_key(first)) == key_hash(identity_key(second))
+
+
+def _put_back(client: Any, access: str, previous: str | None) -> None:
+    """Give *client* back its *previous* token while it still carries *access*, the one the caller put on it: the
+    SDK's HTTP client stamps the token before sending, so an identity call that failed, or that another identity call
+    overtook, leaves it there. A token another call set since stays."""
+    with contextlib.suppress(Exception):
+        if getattr(client, "token", None) == access:
+            client.token = previous
 
 
 def _reconnect_policy(setting: bool | ReconnectPolicy) -> ReconnectPolicy | None:

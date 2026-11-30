@@ -716,8 +716,11 @@ def fake_refresher(monkeypatch: pytest.MonkeyPatch, no_session: None) -> Any:
     return install
 
 
-_SPENT = AuthTokens("spent-access", "spent-refresh")
-_NEW = AuthTokens("new-access", "new-refresh")
+#: The stored pair and its renewal: tokens of one record user, as the server issues them.
+_SPENT = AuthTokens(_record_token(ID="user:carol"), "spent-refresh")
+_NEW = AuthTokens(_record_token(ID="user:carol", exp=9000, iat=8000, nbf=8000, jti="renewed"), "new-refresh")
+#: Another record user's pair, stored by an identity call while a renewal runs.
+_OTHER = AuthTokens(_record_token(ID="user:dave"), "other-refresh")
 
 
 def _renewing() -> Any:
@@ -768,7 +771,7 @@ class TestRenewStored:
         assert await SurrealDBConnectionManager._renew_stored(_SPENT) == _NEW
         assert refresher.calls == []
 
-    @pytest.mark.parametrize("stored", [None, AuthTokens("spent-access")])
+    @pytest.mark.parametrize("stored", [None, AuthTokens(_SPENT.access)])
     async def test_a_forgotten_pair_raises_without_an_exchange(self, fake_refresher: Any, stored: Any) -> None:
         refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
         SurrealDBConnectionManager._set_stored(stored)
@@ -856,6 +859,49 @@ class TestRenewStored:
         refresher.release.set()
         assert await owner == _NEW
         assert _stored() == _NEW
+
+    @pytest.mark.parametrize("when", ["before", "during"])
+    async def test_another_identity_stored_meanwhile_is_never_handed_back(self, fake_refresher: Any, when: str) -> None:
+        def store_other() -> None:
+            SurrealDBConnectionManager._set_stored(_OTHER)
+
+        refresher = fake_refresher(
+            _FakeRefresher(_sdk.Tokens(_NEW.access, _NEW.refresh), before_answer=store_other if when == "during" else None)
+        )
+        SurrealDBConnectionManager._set_stored(_OTHER if when == "before" else _SPENT)
+        with pytest.raises(SurrealDbAuthenticationError, match="another session was stored"):
+            await SurrealDBConnectionManager._renew_stored(_SPENT)
+        assert len(refresher.calls) == (1 if when == "during" else 0)
+        assert _stored() == _OTHER, "the session stored meanwhile stays"
+        assert _renewing() is None
+
+    async def test_a_waiter_gets_the_same_refusal_when_another_identity_was_stored(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(_sdk.Tokens(_NEW.access, _NEW.refresh), hold=True))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        owner = asyncio.ensure_future(SurrealDBConnectionManager._renew_stored(_SPENT))
+        await asyncio.to_thread(refresher.started.wait, 5)
+        waiter = asyncio.ensure_future(SurrealDBConnectionManager._renew_stored(_SPENT))
+        await asyncio.sleep(0.05)
+        SurrealDBConnectionManager._set_stored(_OTHER)
+        refresher.release.set()
+        for call in (owner, waiter):
+            with pytest.raises(SurrealDbAuthenticationError, match="another session was stored"):
+                await call
+        assert _stored() == _OTHER
+
+    async def test_the_same_identity_stored_during_the_exchange_is_what_is_handed_back(self, fake_refresher: Any) -> None:
+        stored_meanwhile = AuthTokens(_record_token(ID="user:carol", jti="signed-in-again"), "again-refresh")
+        fake_refresher(
+            _FakeRefresher(
+                _sdk.Tokens(_NEW.access, _NEW.refresh),
+                before_answer=lambda: SurrealDBConnectionManager._set_stored(stored_meanwhile),
+            )
+        )
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        assert await SurrealDBConnectionManager._renew_stored(_SPENT) == stored_meanwhile, (
+            "the stored pair, never the exchange's pair that was not stored"
+        )
+        assert _stored() == stored_meanwhile
 
 
 class _CarriedClient:
@@ -948,6 +994,27 @@ class TestTokenOperations:
         assert _stored() == _NEW
         assert "new access token" in caplog.text
         assert _NEW.access not in caplog.text
+
+    async def test_another_identity_set_while_the_new_token_is_carried_is_left_on_the_client(
+        self, fake_refresher: Any, cached_client: Any
+    ) -> None:
+        fake_refresher(_FakeRefresher(_sdk.Tokens(_NEW.access, _NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_SPENT)
+        client = cached_client("stored")
+        landed: list[Any] = []
+
+        async def overtaken(token: str) -> None:
+            client.token = token
+            # Another task's authenticate() lands on this client while the new token is on its way.
+            client.token = _OTHER.access
+            SurrealDBConnectionManager._set_stored(_OTHER)
+            SurrealDBConnectionManager._stamp_identity(client, replayable=True, kind="stored", access=_OTHER.access)
+            landed.append(SurrealDBConnectionManager._identity_of(client))
+
+        client.authenticate = overtaken
+        assert await SurrealDBConnectionManager.refresh_tokens() == _NEW
+        assert SurrealDBConnectionManager._identity_of(client) == landed[0], "the other identity's stamp stays"
+        assert client.token == _OTHER.access
 
     @pytest.mark.parametrize("operation", ["refresh_tokens", "revoke_tokens"])
     @pytest.mark.parametrize("stored", [None, AuthTokens("an-access-token")], ids=["no-session", "no-refresh-token"])
@@ -1567,6 +1634,8 @@ class _ScriptedWs(_sdk.SdkAsyncWsConnection):  # type: ignore[misc, valid-type]
         self.during_confirm: Any = None
         #: The access tokens the server refuses to authenticate with.
         self.refused: set[str] = set()
+        #: What happens during the next ``authenticate`` requests, one per request, before the server answers.
+        self.during_authenticate: list[Any] = []
         self.closed = False
 
     async def connect(self, url: str | None = None) -> None:
@@ -1584,6 +1653,8 @@ class _ScriptedWs(_sdk.SdkAsyncWsConnection):  # type: ignore[misc, valid-type]
         self.requests.append((method, first, asyncio.current_task(), _client._reached_transport.get()))
         await asyncio.sleep(0)
         if method == "authenticate":
+            if self.during_authenticate:
+                self.during_authenticate.pop(0)()
             if first in self.refused:
                 self.check_response_for_error(
                     {"error": {"code": -32000, "message": "There was a problem with authentication"}}, process
@@ -3811,6 +3882,9 @@ class _Refusing:
         self.made: list[str | None] = []
         self.authenticated: list[str] = []
         self.refused_tokens: set[str] = set()
+        #: What happens during the next calls of ``authenticate()``, one per call, after the token is set (another
+        #: task's identity call landing while this one waits for the server).
+        self.during_authenticate: list[Any] = []
         self.closed = False
 
     async def run(self) -> str:
@@ -3822,6 +3896,8 @@ class _Refusing:
 
     async def authenticate(self, token: str) -> None:
         self.token = token
+        if self.during_authenticate:
+            self.during_authenticate.pop(0)()
         if token in self.refused_tokens:
             raise _sdk.ServerError("NotAllowed", "There was a problem with authentication")
         self.authenticated.append(token)
@@ -4057,6 +4133,35 @@ class TestHttp401Unit:
 
 _A_PAIR = AuthTokens(_A, "refresh-a")
 _A_NEW = AuthTokens(_A_RENEWED, "refresh-a2")
+_B_PAIR = AuthTokens(_B, "refresh-b")
+
+
+def _bob_signs_in_on(client: Any) -> None:
+    """Another task's ``authenticate(_B, refresh=…)`` on this loop lands: *client* carries, stores and is stamped
+    with Bob's session."""
+    client.token = _B
+    SurrealDBConnectionManager._set_stored(_B_PAIR)
+    SurrealDBConnectionManager._stamp_identity(client, replayable=True, kind="stored", access=_B)
+
+
+def _bob_stored_elsewhere() -> None:
+    """Another event loop stores Bob's session: this loop's client is not touched."""
+    SurrealDBConnectionManager._set_stored(_B_PAIR)
+
+
+def _renewal_storing_bob(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Replace ``_renew_stored`` by one that hands back Alice's renewed pair while Bob's session gets stored on
+    another event loop as it returns; the pairs it was asked to renew."""
+    asked: list[Any] = []
+
+    async def renew(cls: Any, spent: AuthTokens) -> AuthTokens:
+        asked.append(spent)
+        await asyncio.sleep(0)
+        _bob_stored_elsewhere()
+        return _A_NEW
+
+    monkeypatch.setattr(default_connection_class(), "_renew_stored", classmethod(renew))
+    return asked
 
 
 def _revocation_in_progress() -> Any:
@@ -4177,6 +4282,100 @@ class TestHttp401StoredUnit:
         assert refresher.calls == [] and client.authenticated == []
         assert _stored() == bob
 
+    @pytest.mark.parametrize("where", ["this-loop", "another-loop", "as-the-renewal-returns"])
+    async def test_another_identity_set_during_the_renewal_is_not_replaced_nor_replayed_as(
+        self, http_shared: Any, fake_refresher: Any, monkeypatch: pytest.MonkeyPatch, where: str
+    ) -> None:
+        client = http_shared("stored", access=_A)
+        if where == "as-the-renewal-returns":
+            asked = _renewal_storing_bob(monkeypatch)
+        else:
+            landing = (lambda: _bob_signs_in_on(client)) if where == "this-loop" else _bob_stored_elsewhere
+            fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh), before_answer=landing))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        before = SurrealDBConnectionManager._identity_of(client)
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert client.made == [_A], "the request made for Alice is not made again as anyone"
+        assert client.authenticated == []
+        assert _stored() == _B_PAIR
+        stamp = SurrealDBConnectionManager._identity_of(client)
+        if where == "this-loop":
+            assert client.token == _B and stamp is not None and stamp != before
+            assert client._orm_state.expected == resilience.key_hash(resilience.identity_key(_B))
+        else:
+            assert client.token == _A and stamp == before, "the client is left as it was"
+        if where == "as-the-renewal-returns":
+            assert asked == [_A_PAIR]
+
+    @pytest.mark.parametrize("landing", ["after-ours", "before-ours", "another-loop"])
+    async def test_another_identity_set_during_the_authentication_is_not_replayed_as(
+        self, http_shared: Any, fake_refresher: Any, landing: str
+    ) -> None:
+        client = http_shared("stored", access=_A)
+
+        def bob_in_flight() -> None:
+            client.token = _B  # Bob's authenticate() was sent before Alice's renewed token: it answers during it
+
+        fake_refresher(
+            _FakeRefresher(
+                _sdk.Tokens(_A_NEW.access, _A_NEW.refresh), before_answer=bob_in_flight if landing == "before-ours" else None
+            )
+        )
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        before = SurrealDBConnectionManager._identity_of(client)
+
+        def bob_answered() -> None:
+            SurrealDBConnectionManager._set_stored(_B_PAIR)
+            SurrealDBConnectionManager._stamp_identity(client, replayable=True, kind="stored", access=_B)
+
+        client.during_authenticate.append(
+            {
+                "after-ours": lambda: _bob_signs_in_on(client),
+                "before-ours": bob_answered,
+                "another-loop": _bob_stored_elsewhere,
+            }[landing]
+        )
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, lambda c: c.run())
+
+        assert caught.value.retryable is False and caught.value.may_have_run is False
+        assert client.made == [_A], "the request made for Alice is not made again as anyone"
+        assert _stored() == _B_PAIR
+        stamp = SurrealDBConnectionManager._identity_of(client)
+        assert stamp is not None
+        if landing == "another-loop":
+            assert client.token == _A, "Alice's previous token is put back on the client it was on"
+            assert stamp == before
+        else:
+            assert client.token == _B, "Bob's token, put on the client by his own call, stays"
+            assert stamp != before
+            assert client._orm_state.expected == resilience.key_hash(resilience.identity_key(_B))
+
+    async def test_the_same_identity_stored_during_the_renewal_is_replayed_with_the_stored_token(
+        self, http_shared: Any, fake_refresher: Any
+    ) -> None:
+        signed_in_again = AuthTokens(_A_RENEWED, "refresh-again")
+        third = _record_token(ID="user:alice", exp=12000, iat=11000, nbf=11000, jti="third")
+        fake_refresher(
+            _FakeRefresher(
+                _sdk.Tokens(third, "refresh-a3"),
+                before_answer=lambda: SurrealDBConnectionManager._set_stored(signed_in_again),
+            )
+        )
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = http_shared("stored", access=_A)
+
+        assert await _client._sdk_call(client, lambda c: c.run()) == "ran"
+
+        assert client.authenticated == [_A_RENEWED], "the stored token, not the exchange's that was not stored"
+        assert client.made == [_A, _A_RENEWED]
+        assert _stored() == signed_in_again
+
 
 @pytest.mark.usefixtures("scripted")
 class TestStoredRenewalAtReconnectUnit:
@@ -4286,6 +4485,42 @@ class TestStoredRenewalAtReconnectUnit:
         assert len(refresher.calls) == 2
         assert state.checked == state.generation == 2
         assert _stored() == _A_NEW
+
+    @pytest.mark.parametrize("where", ["during-the-exchange", "as-the-renewal-returns"])
+    async def test_another_identity_stored_during_the_renewal_replaces_the_client(
+        self, fake_refresher: Any, monkeypatch: pytest.MonkeyPatch, where: str
+    ) -> None:
+        if where == "as-the-renewal-returns":
+            _renewal_storing_bob(monkeypatch)
+        else:
+            fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh), before_answer=_bob_stored_elsewhere))
+        client, _ = self._reconnected()
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client.query(client, "RETURN 1;")
+
+        assert caught.value.retryable is True, "the connection's identity changed: the drop error, retryable"
+        assert [first for method, first, _, _ in client.requests if method == "authenticate"] == [_A], (
+            "Alice's renewed token is never put on the client"
+        )
+        assert "query" not in client.data_requests()
+        assert _stored() == _B_PAIR
+        assert _client.is_retired(client) and _cached() is None
+
+    async def test_another_identity_stored_while_the_session_is_put_back_replaces_the_client(self) -> None:
+        client, _ = _shared("stored", _A)
+        client._set_status("reconnecting")
+        _noted(client, None)
+        client.during_authenticate.append(_bob_stored_elsewhere)
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client.query(client, "RETURN 1;")
+
+        assert caught.value.retryable is True
+        assert [first for method, first, _, _ in client.requests if method == "authenticate"] == [_A]
+        assert "query" not in client.data_requests()
+        assert _stored() == _B_PAIR
+        assert _client.is_retired(client) and _cached() is None
 
 
 # ==================== HTTP 401: one replay (E2E) ====================
