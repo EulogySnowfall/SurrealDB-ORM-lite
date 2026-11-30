@@ -39,13 +39,9 @@ SurrealDBConnectionManager.set_connection(
   `close_all_connections()` (every client), or `async with SurrealDBConnectionManager():` around the work.
 - Several databases: `add_connection(name, url=…, …)`, a model's `SurrealConfigDict(connection=name)`, and
   `async with SurrealDBConnectionManager.using(name):` to redirect a block.
-- Since v0.51.0 a dropped WebSocket reconnects by default (`reconnect=True`, or a `ReconnectPolicy`): requests made
-  during the outage wait and run on the same client, and the ORM confirms the connection's identity with the server
-  before any of them runs. A request in flight at the drop raises a retryable `SurrealDbConnectionError`: read its
-  `may_have_run` before running a write again. With `renew_access=True` (the default) tokens are renewed for you; the
-  ORM alone holds the stored refresh token (never the shared client) and announces a new pair with
-  `on("auth", callback)`: persist it from there. Do not call `signin()`/`authenticate()` on a `get_client()` client to
-  change identity: it does not survive a reconnect; use the manager's methods
+- Since v0.51.0 a dropped WebSocket reconnects by default and waiting requests resume on the same client; one in
+  flight at the drop raises a retryable `SurrealDbConnectionError` (check `may_have_run` before replaying a write).
+  Persist renewed tokens from `on("auth", …)`; change identity with the manager's methods, never on `get_client()`
   ([connection resilience](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)).
 
 ## Models and idioms
@@ -227,8 +223,7 @@ assert missing and duplicate
 - `SurrealDbError`: the database refused or failed an operation. Subclasses: `SurrealDbNotFoundError` (no such
   record or resource), `SurrealDbConflictError` (a retryable transaction conflict) and `SurrealDbAuthenticationError`
   (sign-in, sign-up, tokens).
-- `SurrealDbConnectionError`: the connection cannot be made, or a URL the SDK refuses. `retryable` says whether
-  the same call may succeed again, and `may_have_run` (v0.51.0) whether the request may have run on the server.
+- `SurrealDbConnectionError`: the connection cannot be made, or a URL the SDK refuses (see `retryable`, `may_have_run`).
 - `SurrealDbValidationError`: data refused before it is sent. Pydantic's `ValidationError` comes from building a
   model; `ValueError` and `TypeError` from a wrong argument, before any request.
 
