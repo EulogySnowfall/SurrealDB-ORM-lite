@@ -49,8 +49,12 @@ manager gives the client (its ``auth=``), and renewed by it. Each shared WebSock
 including one that was already inside ``connect()``. When the SDK reconnects it, no request is let through before the
 guard's post-reconnect check decided, once per reconnect, that the client still runs as the identity the manager put
 on it: an identity the SDK noted that the manager did not put on the client is a loss, and otherwise the server must
-confirm the identity (``RETURN $token``). Each shared client keeps a :class:`ClientState`: the settings epoch it was
-built under and the identity the manager last put on it.
+confirm the identity (``RETURN $token``). Outside a reconnect, an identity the SDK notes on the client's own session
+that the manager did not put there makes the same check decide before the next request, and the configured
+credentials never sign in a client that carries, or is being given, another identity. A shared HTTP client sends the
+token it holds with each request: one that holds the configured identity's token instead of the session the manager
+put on it gets the session back before the request, or the request raises. Each shared client keeps a
+:class:`ClientState`: the settings epoch it was built under and the identity the manager last put on it.
 
 ``normalize()`` maps the SDK 3.0 values the ORM reads differently: SurrealDB's ``NULL`` (the SDK's ``Null``) is
 ``None``, a native set (``SurrealSet``) is a ``set`` — a ``list`` when a ``set`` would lose an item — and an open range
@@ -66,7 +70,7 @@ import contextvars
 import copy
 import enum
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Protocol, TypeVar
 from uuid import UUID
 
@@ -189,7 +193,11 @@ async def _sdk_call(client: Any, op: Callable[[Any], Awaitable[_T]]) -> _T:
     *op* takes the client, so that the same call can be made on another one: a request a shared HTTP client sent and
     the server refused with 401 is made once more, on the client its owner answers (:func:`_replay_target`). A 401
     means the server ran nothing, so the request never runs twice; a second refusal is raised.
+
+    A shared HTTP client sends the token it holds with every request: before the call, that token must be the
+    identity the manager put on the client (:func:`_held_identity`).
     """
+    await _held_identity(client)
     try:
         return await _sdk_call_once(client, op)
     except SurrealDbConnectionError as refused:
@@ -210,6 +218,50 @@ async def _sdk_call_once(client: Any, op: Callable[[Any], Awaitable[_T]]) -> _T:
     finally:
         _count(client, -1)
         _reached_transport.reset(reached)
+
+
+#: What a request on a shared HTTP client raises when the identity the manager put on the client could not be put
+#: back on it because a connection failed (v0.51.0): nothing was sent.
+_NOT_PUT_BACK = "The connection's identity could not be put back on the client; the request was not sent."
+
+
+async def _held_identity(client: Any) -> None:
+    """Before a request on the shared HTTP *client* that carries a session (v0.51.0): when the token the client holds
+    is the configured identity rather than that session — an identity the manager did not put on the client — the
+    owner puts the session back (``GuardOwner._guard_lost``), or the error it decides is raised and nothing is sent.
+
+    Only the configured identity is compared: a token the application put on the client with the SDK's own calls is
+    not the manager's to change. A no-op for every other client.
+    """
+    state = state_of(client)
+    if state is None or isinstance(state, _Guard) or state.kind not in ("stored", "unstored"):
+        return
+    if not _holds_configured(client, state):
+        return
+    if state.putting_back is None:
+        state.putting_back = asyncio.Lock()
+    async with state.putting_back:
+        while _holds_configured(client, state):
+            owner = state.owner()
+            outcome = None if owner is None else await owner._guard_lost(client, state, state.stamp)
+            if owner is None or outcome is Undecided.NO_DECISION:
+                error = SurrealDbConnectionError(_NOT_PUT_BACK)
+                error.retryable = True
+                error.may_have_run = False
+                raise error
+            if isinstance(outcome, BaseException):
+                raise _copy_error(outcome)
+
+
+def _holds_configured(client: Any, state: "ClientState") -> bool:
+    """Whether the shared HTTP *client*, stamped with a session, holds the configured identity's token."""
+    token = getattr(client, "token", None)
+    if state.kind not in ("stored", "unstored") or not isinstance(token, str) or token == state.held_checked:
+        return False
+    if _is_configured(identity_key(token), state.user):
+        return True
+    state.held_checked = token  # read once per token: the claims of a token never change
+    return False
 
 
 async def _replay_target(client: Any, refused: SurrealDbConnectionError) -> Any:
@@ -628,12 +680,21 @@ class ClientState:
     :param owner: the connection manager that built the client (kept as a weak reference).
     :param renew_access: whether the connection renews the client's identity when the server refuses it: an HTTP
         request refused with 401 is then made once more (:func:`_sdk_call`).
+    :param user: the configured user's name, for a client the SDK signs in with the configured credentials.
     """
 
-    def __init__(self, *, epoch: int, owner: "GuardOwner | None" = None, renew_access: bool = False) -> None:
+    def __init__(
+        self, *, epoch: int, owner: "GuardOwner | None" = None, renew_access: bool = False, user: str | None = None
+    ) -> None:
         self.epoch = epoch
         self._owner = None if owner is None else weakref.ref(owner)
         self.renew_access = renew_access
+        #: The configured user's name, for a client the SDK signs in with the configured credentials.
+        self.user = user
+        #: Serialises the putting back of a shared HTTP client's identity (:func:`_held_identity`).
+        self.putting_back: asyncio.Lock | None = None
+        #: The last token the client held that :func:`_held_identity` found was not the configured identity's.
+        self.held_checked: str | None = None
         #: The client opened in place of this one after the server refused its credentials (HTTP 401), while it opens
         #: and once it is open: every request refused on this client is made on that same one.
         self.replacement: asyncio.Future[Any] | None = None
@@ -658,6 +719,22 @@ _CONFIRM_IDENTITY = "RETURN $token;"
 _SCOPE_CLAIMS = frozenset({"NS", "DB", "AC"})
 
 
+def _is_configured(claims: Any, user: str | None) -> bool:
+    """Whether *claims* (a token's, or the server's answer for a session) are the configured identity: the configured
+    user, with no namespace, database or access method."""
+    return isinstance(claims, dict) and claims.get("ID") == user and not _SCOPE_CLAIMS & claims.keys()
+
+
+class ConfiguredSigninDeclined(Exception):
+    """What the configured credentials of a shared WebSocket client raise when the SDK asks for them while the client
+    carries, or is being given, another identity (:meth:`_Guard.declines_configured`): the SDK then signs nothing in.
+    Internal: never announced to the connection's listeners."""
+
+
+#: What an identity call claims when the identity it sets is not known before the server answers (a sign-in).
+_ANY_IDENTITY = object()
+
+
 class Undecided(enum.Enum):
     """What the guard's owner answers when the post-reconnect check reached no decision (:class:`GuardOwner`)."""
 
@@ -678,8 +755,11 @@ class GuardOwner(Protocol):
         """Stop serving *client*: the next call of the connection gets a new client."""
         ...  # pragma: no cover
 
-    async def _guard_lost(self, client: Any, state: "_Guard", start: IdentityStamp | None) -> BaseException | Undecided | None:
-        """*client*'s identity was not the one the manager put on it: put it back (``None``), or the error every
+    async def _guard_lost(
+        self, client: Any, state: ClientState, start: IdentityStamp | None
+    ) -> BaseException | Undecided | None:
+        """*client*'s identity was not the one the manager put on it (after a reconnect, or noted outside one; over
+        HTTP, the configured identity's token held instead of a session): put it back (``None``), or the error every
         request of the reconnect raises, or :class:`Undecided`."""
         ...  # pragma: no cover
 
@@ -720,16 +800,25 @@ class _Guard(ClientState):
         self.drops = 0
         #: The reconnect generation: how many reconnects the SDK started.
         self.generation = 0
-        #: The last generation whose post-reconnect check decided.
+        #: How many identities the SDK noted on the client's own session, outside a reconnect, that the manager did not
+        #: put on the client (:meth:`on_auth`): each one makes the server confirm the identity before the next request.
+        self.noted = 0
+        #: Those identities, in order (hashed identity keys; ``None`` for a sign-out).
+        self._noted_keys: list[str | None] = []
+        #: The last generation, and the last count of :attr:`noted`, whose check decided.
         self.checked = 0
+        self.checked_noted = 0
         #: What every request of that generation raises, or ``None`` when its check passed.
         self.failure: BaseException | None = None
         #: The identities the SDK noted on the client's own session during the current generation (hashed identity
         #: keys; ``None`` for a sign-out), whichever task noted them.
         self.seen: list[str | None] = []
-        #: The last post-reconnect check started, and the generation it decides.
+        #: The last check started, and the generation and count of :attr:`noted` it decides.
         self.check_task: asyncio.Task[None] | None = None
-        self._check_generation = -1
+        self._check_round: tuple[int, int] = (-1, -1)
+        #: What the identity calls in progress on the client's own session set (:meth:`claim`): a hashed identity key,
+        #: ``None`` for a sign-out, or :data:`_ANY_IDENTITY` when the server's answer decides it.
+        self._claims: list[object] = []
         #: The checks still running: their own requests go through without waiting for a check.
         self._check_tasks: set[asyncio.Task[None]] = set()
         #: Whether the SDK started a reconnect it has not finished.
@@ -799,17 +888,62 @@ class _Guard(ClientState):
 
     def on_error(self, exc: BaseException) -> None:
         """The SDK's ``error`` event (a failed reconnect attempt or renewal): announced as an ORM error
-        (:func:`event_error`)."""
+        (:func:`event_error`). A sign-in the configured credentials declined (:meth:`declines_configured`) is not an
+        error of the connection: it is not announced."""
+        if isinstance(exc, ConfiguredSigninDeclined):
+            return
         if self._forwards():
             self._forward("error", event_error(exc))
 
     def on_auth(self, tokens: Any, session_id: Any = None) -> None:
-        """The SDK's ``auth`` event: an identity it noted on a session. Recorded for the client's own session only;
-        the post-reconnect check decides what it means."""
+        """The SDK's ``auth`` event: an identity it noted on a session. Recorded for the client's own session only.
+
+        During a reconnect, the post-reconnect check decides what it means. Outside one, an identity the manager did
+        not put on the client — noted while the client carries a session, or while an identity call is in progress on
+        it, and not what that call sets — makes the server confirm the client's identity before the next request
+        (:attr:`noted`), whichever task noted it. The configured identity noted while the client carries it is the
+        SDK keeping it up to date: nothing to confirm.
+        """
         if session_id is not None:
             return
         access = None if tokens is None else getattr(tokens, "access", None)
-        self.seen.append(None if access is None else key_hash(identity_key(access)))
+        key = None if access is None else key_hash(identity_key(access))
+        self.seen.append(key)
+        if self.reconnecting:
+            return
+        if self._claims:
+            if any(claim is _ANY_IDENTITY or claim == key for claim in self._claims):
+                return
+        elif self.kind not in ("stored", "unstored") or key == self.expected:
+            return
+        self._noted_keys.append(key)
+        self.noted += 1
+
+    @contextlib.contextmanager
+    def claim(self, identity: object) -> Iterator[None]:
+        """An identity call on the client's own session in progress, setting *identity* (:attr:`_claims`): the
+        identity the SDK notes for it is the call's own (:meth:`on_auth`). The claim ends when the call returns, in
+        the step the manager stamps what it put on the client."""
+        self._claims.append(identity)
+        try:
+            yield
+        finally:
+            self._claims.remove(identity)
+
+    def declines_configured(self) -> bool:
+        """Whether the configured credentials refuse to sign the client in now: while it is connected and carries a
+        session, or an identity call is in progress on it. Only the SDK asks for them, and only the configured
+        identity is theirs to put on the client; a reconnect, which the post-reconnect check follows, is never
+        declined."""
+        client = self._client()
+        if client is None or self.reconnecting or getattr(client, "status", None) != "connected":
+            return False
+        return bool(self._claims) or self.kind in ("stored", "unstored")
+
+    def due(self) -> bool:
+        """Whether a check must decide before the next request: a reconnect, or an identity the SDK noted outside one
+        (:attr:`noted`), not decided yet."""
+        return (self.checked, self.checked_noted) != (self.generation, self.noted)
 
     def dropped_error(self) -> SurrealDbConnectionError:
         """The retryable error of a request the client will not let through after a drop: nothing was sent."""
@@ -824,22 +958,22 @@ class _Guard(ClientState):
         return task is not None and task in self._check_tasks
 
     async def check(self) -> None:
-        """Wait for the post-reconnect check of the current generation, starting it when none runs.
+        """Wait for the check of the current generation and count of noted identities, starting it when none runs.
 
         The check runs in a task of its own, shielded: a request that is cancelled while it waits never cancels it.
         """
-        generation = self.generation
+        decides = (self.generation, self.noted)
         task = self.check_task
-        if task is None or task.done() or self._check_generation != generation:
-            task = asyncio.get_running_loop().create_task(self._check(generation))
+        if task is None or task.done() or self._check_round != decides:
+            task = asyncio.get_running_loop().create_task(self._check(*decides))
             self._check_tasks.add(task)
             task.add_done_callback(self._check_tasks.discard)
-            self.check_task, self._check_generation = task, generation
+            self.check_task, self._check_round = task, decides
         await asyncio.shield(task)
 
-    def _decide(self, generation: int, failure: BaseException | None) -> None:
-        if generation > self.checked:
-            self.checked, self.failure = generation, failure
+    def _decide(self, generation: int, noted: int, failure: BaseException | None) -> None:
+        if (generation, noted) > (self.checked, self.checked_noted):
+            self.checked, self.checked_noted, self.failure = generation, noted, failure
 
     def _confirms(self, answer: Any) -> bool:
         """Whether *answer*, the server's claims for the client's own session, are the identity expected."""
@@ -847,33 +981,35 @@ class _Guard(ClientState):
             return False
         expected = self.expected
         if isinstance(expected, tuple):
-            return answer.get("ID") == expected[1] and not _SCOPE_CLAIMS & answer.keys()
+            return _is_configured(answer, expected[1])
         return expected is not None and key_hash(identity_key(answer)) == expected
 
-    async def _check(self, generation: int) -> None:
-        """The post-reconnect check: decide once, for the reconnect *generation*, whether the client still runs as
-        the identity the manager put on it.
+    async def _check(self, generation: int, noted: int) -> None:
+        """The identity check: decide once, for the reconnect *generation* and the first *noted* identities the SDK
+        noted outside a reconnect, whether the client still runs as the identity the manager put on it.
 
-        In order: a client the connection no longer serves is replaced; an identity the SDK noted during the
-        reconnect that is not the stamp's is a loss; otherwise the server must confirm the identity
-        (:data:`_CONFIRM_IDENTITY`), anything else being a loss. A loss is handled by the owner, by what the manager
-        put on the client. A stamp made while the check runs makes it start over; a connection failure ends it
-        without a decision.
+        In order: a client the connection no longer serves is replaced; an identity the SDK noted — during the
+        reconnect when the check follows one, else outside it (:attr:`noted`) — that is not the stamp's is a loss;
+        otherwise the server must confirm the identity (:data:`_CONFIRM_IDENTITY`), anything else being a loss. A loss
+        is handled by the owner, by what the manager put on the client. A stamp made while the check runs makes it
+        start over; a connection failure ends it without a decision.
         """
         client = self._client()
         owner = None if self._owner is None else self._owner()
         if client is None:  # pragma: no cover - the waiting request holds the client
             return
+        after_reconnect = generation != self.checked
         while True:
             start = self.stamp
             if owner is not None and owner._guard_superseded(client, self):
                 await owner._guard_replace(client)
-                self._decide(generation, self.dropped_error())
+                self._decide(generation, noted, self.dropped_error())
                 return
             # An identity the SDK noted that the manager did not put on the client: compared with the stamp as it is
             # now, so the manager's own identity call, stamped in the same step, is never taken for a foreign one.
             # The configured identity is signed in afresh at every reconnect: the server confirms it below.
-            lost = self.kind in ("stored", "unstored") and any(key != self.expected for key in self.seen)
+            keys = (self.seen if after_reconnect else []) + self._noted_keys[self.checked_noted : noted]
+            lost = self.kind in ("stored", "unstored") and any(key != self.expected for key in keys)
             if not lost:
                 try:
                     answer = await query(client, _CONFIRM_IDENTITY)
@@ -890,24 +1026,24 @@ class _Guard(ClientState):
             if not lost:
                 if owner is not None:
                     owner._guard_confirmed(client)
-                self._decide(generation, None)
+                self._decide(generation, noted, None)
                 return
             if owner is None:
                 refuse(client, self.dropped, retryable=True)
-                self._decide(generation, self.dropped_error())
+                self._decide(generation, noted, self.dropped_error())
                 return
             outcome = await owner._guard_lost(client, self, start)
             if outcome is Undecided.START_OVER:
                 continue
             if outcome is Undecided.NO_DECISION:
                 return
-            self._decide(generation, outcome)
+            self._decide(generation, noted, outcome)
             return
 
     async def raise_decided(self, client: Any, url: str | None) -> None:
         """Raise what a request on *client* must raise instead of being let through: the outcome of the current
-        reconnect's check when it failed, else the refusal of a client that refuses its requests."""
-        if self.checked == self.generation and self.failure is not None:
+        check when it failed, else the refusal of a client that refuses its requests."""
+        if not self.due() and self.failure is not None:
             raise _copy_error(self.failure)
         if is_retired(client):
             await client.connect(url)  # the refusal: raises, nothing is sent
@@ -979,9 +1115,9 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: 
                 if is_retired(target):
                     await target.connect(url)
                 continue
-            if state.checked != state.generation:
+            if state.due():
                 await state.check()
-                if state.drops != seen or state.checked != state.generation:
+                if state.drops != seen or state.due():
                     # The connection dropped again during the check, or it decided nothing: go round again.
                     if is_retired(target):
                         await state.raise_decided(target, url)
@@ -991,7 +1127,38 @@ def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: 
         _reached_transport.set(True)
 
     client.connect = gated  # type: ignore[method-assign]
+    _claim_identity_calls(client, state)
     return state
+
+
+def _claim_identity_calls(client: Any, state: _Guard) -> None:
+    """Replace the identity calls of the guarded *client* on the instance, so that each one, on the client's own
+    session, claims the identity it sets while it runs (:meth:`_Guard.claim`): the manager's and the application's
+    alike. The class's method is looked up at each call, with the client held weakly."""
+    held = state._client
+
+    def claiming(name: str, session_at: int, identity: Callable[[tuple[Any, ...], dict[str, Any]], object]) -> None:
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            target = held()
+            if target is None:  # pragma: no cover - the caller holds the client
+                raise SurrealDbConnectionError(state.dropped)
+            method = getattr(type(target), name)
+            session = args[session_at] if len(args) > session_at else kwargs.get("session_id")
+            if session is not None:
+                return await method(target, *args, **kwargs)
+            with state.claim(identity(args, kwargs)):
+                return await method(target, *args, **kwargs)
+
+        setattr(client, name, call)
+
+    def token_identity(args: tuple[Any, ...], kwargs: dict[str, Any]) -> object:
+        token = args[0] if args else kwargs.get("token")
+        return key_hash(identity_key(token)) if isinstance(token, str) else _ANY_IDENTITY
+
+    claiming("authenticate", 1, token_identity)
+    claiming("invalidate", 0, lambda args, kwargs: None)
+    claiming("signin", 1, lambda args, kwargs: _ANY_IDENTITY)
+    claiming("signup", 1, lambda args, kwargs: _ANY_IDENTITY)
 
 
 def status_of(client: Any) -> ConnectionStatus:
@@ -1020,15 +1187,19 @@ def state_of(client: Any) -> ClientState | None:
     return found if isinstance(found, ClientState) else None
 
 
-def track(client: Any, *, epoch: int, owner: GuardOwner | None = None, renew_access: bool = False) -> ClientState | None:
+def track(
+    client: Any, *, epoch: int, owner: GuardOwner | None = None, renew_access: bool = False, user: str | None = None
+) -> ClientState | None:
     """Give the shared HTTP *client* its :class:`ClientState` (v0.51.0); a no-op for any other object.
 
-    :param owner: the connection manager, asked what to do with a request the server refused with 401.
+    :param owner: the connection manager, asked what to do with a request the server refused with 401, and with a
+        request made while the client holds the configured identity instead of its session (:func:`_held_identity`).
     :param renew_access: the connection's setting: without it, such a request is never made again.
+    :param user: the configured user's name.
     """
     if SdkAsyncHttpConnection is None or not isinstance(client, SdkAsyncHttpConnection):
         return None
-    state = ClientState(epoch=epoch, owner=owner, renew_access=renew_access)
+    state = ClientState(epoch=epoch, owner=owner, renew_access=renew_access, user=user)
     client._orm_state = state  # type: ignore[attr-defined]
     return state
 

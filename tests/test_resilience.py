@@ -2200,6 +2200,165 @@ class TestPostReconnectCheckUnit:
         assert client.data_requests() == []
 
 
+#: Tokens of the scripted connection's configured user (``owner``): a first one, and one the SDK renewed.
+_OWNER = _jwt(ID="owner", iss="SurrealDB", exp=2000, iat=1000, nbf=1000, jti="first")
+_OWNER_RENEWED = _jwt(ID="owner", iss="SurrealDB", exp=9000, iat=8000, nbf=8000, jti="second")
+
+
+@pytest.mark.usefixtures("scripted")
+class TestNotedIdentityUnit:
+    """I1 outside a reconnect: an identity the SDK notes on a shared WebSocket client that the manager did not put on
+    it is decided before the next request, as after a reconnect; the configured credentials never sign in a client
+    that carries, or is being given, another identity."""
+
+    @pytest.mark.parametrize("noted", [_OWNER, _B, None], ids=["configured", "another-identity", "signed-out"])
+    async def test_the_stored_session_is_put_back_before_the_next_request(self, noted: str | None) -> None:
+        client, state = _shared("stored", _A)
+        _noted(client, noted)
+
+        assert await _client.query(client, "RETURN 1;") == 1
+
+        assert [(method, first) for method, first, _, _ in client.requests] == [("authenticate", _A), ("query", "RETURN 1;")]
+        assert not _client.is_retired(client) and _cached() is client
+        assert state.kind == "stored" and (state.checked, state.checked_noted) == (0, 1)
+        assert _client.generation(client) == 0, "not a reconnect: an open transaction is not ended"
+
+    async def test_an_unstored_identity_is_lost_before_the_next_request(self) -> None:
+        client, _ = _shared("unstored", _A)
+        _noted(client, _OWNER)
+
+        with pytest.raises(SurrealDbAuthenticationError) as caught:
+            await _client.query(client, "RETURN 1;")
+
+        assert str(caught.value) == _lost_identity_text()
+        assert client.requests == []
+        assert _client.is_retired(client) and _cached() is None
+
+    @pytest.mark.parametrize(
+        ("kind", "noted"), [("configured", _OWNER_RENEWED), ("stored", _A_RENEWED), ("unstored", _A_RENEWED)]
+    )
+    async def test_the_identity_the_client_carries_noted_again_asks_nothing(self, kind: Any, noted: str) -> None:
+        client, state = _shared(kind, None if kind == "configured" else _A)
+        _noted(client, noted)
+
+        assert await _client.query(client, "RETURN 1;") == 1
+
+        assert [first for _, first, _, _ in client.requests] == ["RETURN 1;"]
+        assert state.noted == 0
+
+    @pytest.mark.parametrize("store", [True, False], ids=["store", "no-store"])
+    async def test_an_identity_noted_during_the_managers_identity_call_is_decided_before_the_next_request(
+        self, store: bool
+    ) -> None:
+        client, _ = _shared("configured")
+        client.during_authenticate.append(lambda: _noted(client, _OWNER_RENEWED))
+
+        await SurrealDBConnectionManager.authenticate(_A, store=store)
+
+        if store:
+            assert await _client.query(client, "RETURN 1;") == 1
+            assert [(method, first) for method, first, _, _ in client.requests] == [
+                ("authenticate", _A),
+                ("authenticate", _A),
+                ("query", "RETURN 1;"),
+            ]
+            assert _cached() is client
+            return
+        with pytest.raises(SurrealDbAuthenticationError) as caught:
+            await _client.query(client, "RETURN 1;")
+        assert str(caught.value) == _lost_identity_text()
+        assert client.data_requests() == ["authenticate"]
+
+    async def test_the_identity_an_identity_call_sets_is_its_own(self) -> None:
+        client, state = _shared("configured")
+
+        await SurrealDBConnectionManager.authenticate(_A, store=False)
+        assert await _client.query(client, "RETURN 1;") == 1
+
+        assert [first for _, first, _, _ in client.requests] == [_A, "RETURN 1;"]
+        assert state.noted == 0
+
+    async def test_an_identity_call_on_another_session_claims_nothing(self) -> None:
+        client, state = _shared("stored", _A)
+        session = uuid4()
+
+        await client.authenticate(_B, session)
+        await client.authenticate(_B, session_id=session)
+        await client.invalidate(session)
+
+        assert state.noted == 0 and state._claims == []
+
+    async def test_a_check_that_decided_lets_the_next_request_through(self) -> None:
+        client, state = _shared("stored", _A)
+        _noted(client, _OWNER)
+        await _client.query(client, "RETURN 1;")
+
+        assert await _client.query(client, "RETURN 2;") == 1
+
+        assert [first for _, first, _, _ in client.requests] == [_A, "RETURN 1;", "RETURN 2;"]
+        assert not state.due()
+
+    async def test_the_configured_credentials_are_declined_while_the_client_carries_a_session(self) -> None:
+        configured, configured_state = _shared("configured")
+        assert not configured_state.declines_configured()
+        with configured_state.claim(None):
+            assert configured_state.declines_configured(), "an identity call in progress"
+        assert not configured_state.declines_configured()
+
+        for kind in ("stored", "unstored"):
+            client, state = _shared(kind, _A)
+            assert state.declines_configured()
+            client._set_status("reconnecting")
+            assert not state.declines_configured(), "a reconnect is never declined: its check follows it"
+            client._set_status("connected", "3.3.5")
+            assert state.declines_configured()
+
+    async def test_a_declined_sign_in_is_not_announced(self) -> None:
+        client, _ = _shared("stored", _A)
+        errors: list[Any] = []
+        SurrealDBConnectionManager.on("error", errors.append)
+
+        client._emit("error", _client.ConfiguredSigninDeclined("declined"))
+        client._emit("error", _sdk.ConnectionUnavailableError("the connection dropped"))
+
+        assert [type(error) for error in errors] == [SurrealDbConnectionError]
+
+    @pytest.mark.parametrize("held", [_OWNER, _B, None], ids=["configured", "another-identity", "none"])
+    async def test_an_http_client_holding_the_configured_token_sends_nothing_without_its_owner(self, held: str | None) -> None:
+        """Only the configured identity's token is put right; any other token is the application's own."""
+        client = _http_client()
+        state = _client.track(client, epoch=1, user="owner")
+        assert state is not None
+        _client.note_identity(
+            client, resilience.IdentityStamp.new("fp", True, "stored"), resilience.key_hash(resilience.identity_key(_A))
+        )
+        client.token = held
+        sent: list[Any] = []
+
+        async def op(c: Any) -> Any:
+            sent.append(c)
+            return 1
+
+        if held != _OWNER:
+            assert await _client._sdk_call(client, op) == 1
+            assert await _client._sdk_call(client, op) == 1
+            assert sent == [client, client]
+            return
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await _client._sdk_call(client, op)
+        assert caught.value.retryable is True and caught.value.may_have_run is False
+        assert sent == []
+
+    async def test_the_configured_credentials_decline_when_their_guard_says_so(self) -> None:
+        declined = [False]
+        provider = connection_manager._configured_provider("owner", "pw", declines=lambda: declined[0])
+
+        assert await provider() == {"username": "owner", "password": "pw"}
+        declined[0] = True
+        with pytest.raises(_client.ConfiguredSigninDeclined):
+            await provider()
+
+
 @pytest.mark.usefixtures("scripted")
 class TestStampStepUnit:
     """The manager stamps a guarded client in the same step as the identity call that changed it: the guard never
@@ -2942,6 +3101,149 @@ class TestRawIdentityCallsE2E:
             else:
                 # The setter did not change the identity replayed on this line: the client kept the stored session.
                 assert replayed[:1] == [[stored]]
+
+
+#: A table no record user may read (``PERMISSIONS NONE``), with one row.
+_GUARDED_TABLE = "res_guard_secret"
+
+
+async def _define_guarded_table(client: Any) -> None:
+    """Define :data:`_GUARDED_TABLE` with *client* (root); :func:`_guarded_table_removed` removes it."""
+    await _client.query(client, f"REMOVE TABLE IF EXISTS {_GUARDED_TABLE};")
+    await _client.query(client, f"DEFINE TABLE {_GUARDED_TABLE} SCHEMALESS PERMISSIONS NONE;")
+    await _client.query(client, f"UPSERT {_GUARDED_TABLE}:one SET value = 1;")
+
+
+@contextlib.asynccontextmanager
+async def _guarded_table_removed() -> AsyncIterator[None]:
+    """:data:`_GUARDED_TABLE` removed after the block, on a root client of its own; the default connection unset."""
+    try:
+        yield
+    finally:
+        async with orm_client(_GUARDED_TABLE):
+            pass
+        await SurrealDBConnectionManager.unset_connection()
+
+
+def _sdk_renews_during_authenticate(monkeypatch: pytest.MonkeyPatch, client: Any, *, settle: bool) -> list[Any]:
+    """Start the SDK's own renewal of the WebSocket *client*'s configured identity while the next identity call of
+    the manager is on its way; with *settle*, the call returns once the renewal ended. The renewals started."""
+    started: list[Any] = []
+    authenticate = client.authenticate
+
+    async def renewing(token: str, *args: Any, **kwargs: Any) -> None:
+        monkeypatch.setattr(client, "authenticate", authenticate)
+        call = asyncio.ensure_future(authenticate(token, *args, **kwargs))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        client._start_renewal()
+        started.append(client._renewal_task)
+        await call
+        if settle:
+            await started[-1]
+
+    monkeypatch.setattr(client, "authenticate", renewing)
+    return started
+
+
+def _sdk_http_renews_during_authenticate(monkeypatch: pytest.MonkeyPatch, client: Any) -> list[Any]:
+    """Make the HTTP *client*'s configured token due for renewal, and send a request, while the next identity call of
+    the manager is on its way: the SDK renews the configured identity for that request, and is given the configured
+    credentials once that call returned. What happened, in order."""
+    import surrealdb.connections.async_http as sdk_http
+
+    answers: list[Any] = []
+    authenticate = client.authenticate
+    renewal_due = sdk_http.renewal_due
+    credentials = client._auth_provider
+    returned = asyncio.Event()
+
+    async def given_once_returned() -> Any:
+        given = await credentials()
+        await returned.wait()
+        answers.append("credentials given")
+        return given
+
+    async def renewing(token: str, *args: Any, **kwargs: Any) -> None:
+        monkeypatch.setattr(client, "authenticate", authenticate)
+        configured = client.token
+        monkeypatch.setattr(client, "_auth_provider", given_once_returned)
+        call = asyncio.ensure_future(authenticate(token, *args, **kwargs))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        monkeypatch.setattr(sdk_http, "renewal_due", lambda held: held == configured)
+        other = asyncio.ensure_future(_client.query(client, "RETURN 1;"))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        try:
+            await call
+            returned.set()
+            answers.append(await other)
+        finally:
+            monkeypatch.setattr(sdk_http, "renewal_due", renewal_due)
+            monkeypatch.setattr(client, "_auth_provider", credentials)
+
+    monkeypatch.setattr(client, "authenticate", renewing)
+    return answers
+
+
+@pytest.mark.usefixtures("no_session")
+class TestIdentityBetweenReconnectsE2E:
+    """I1 outside a reconnect: whatever the SDK does on its own with a shared client's configured credentials, a
+    request runs under the identity the manager put on the client, or not at all."""
+
+    @pytest.mark.parametrize("settle", [True, False], ids=["settled", "unsettled"])
+    @pytest.mark.parametrize("store", [True, False], ids=["store", "no-store"])
+    async def test_the_next_request_runs_under_the_identity_put_on_the_websocket_client(
+        self, monkeypatch: pytest.MonkeyPatch, store: bool, settle: bool
+    ) -> None:
+        async with _guarded_table_removed(), _exchange_server("ws") as (_proxy, client, _refreshable):
+            await _define_guarded_table(client)
+            errors: list[Any] = []
+            SurrealDBConnectionManager.on("error", errors.append)
+            renewals = _sdk_renews_during_authenticate(monkeypatch, client, settle=settle)
+
+            record = await _record_user(store=store)
+            await asyncio.gather(*renewals)
+
+            assert len(renewals) == 1
+            assert record is not None and record != "root"
+            assert await _client.query(client, _WHO) == [record, _EXCHANGE_ACCESS]
+            assert await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};") == []
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert errors == [], "nothing is announced"
+
+    @pytest.mark.parametrize("store", [True, False], ids=["store", "no-store"])
+    async def test_the_next_request_runs_under_the_identity_put_on_the_http_client(
+        self, monkeypatch: pytest.MonkeyPatch, store: bool
+    ) -> None:
+        async with _guarded_table_removed(), _exchange_server("http") as (_proxy, client, _refreshable):
+            await _define_guarded_table(client)
+            answers = _sdk_http_renews_during_authenticate(monkeypatch, client)
+            email = f"{uuid4().hex}@example.test"
+            await SurrealDBConnectionManager.signup(
+                access=_EXCHANGE_ACCESS, variables={"email": email, "pass": _EXCHANGE_PASSWORD}, store=store
+            )
+            assert answers == ["credentials given", 1]
+
+            if not store:
+                # Nothing keeps a store=False token: the identity is lost, and nothing runs under another one.
+                with pytest.raises(SurrealDbAuthenticationError) as caught:
+                    await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};")
+                assert str(caught.value) == _lost_identity_text()
+                return
+            record, access = await _client.query(client, _WHO)
+            assert record is not None and access == _EXCHANGE_ACCESS
+            assert await _client.query(client, f"SELECT * FROM {_GUARDED_TABLE};") == []
+            assert await SurrealDBConnectionManager.get_client() is client
+
+    async def test_a_raw_authenticate_on_an_http_client_is_not_undone(self) -> None:
+        async with _exchange_server("http") as (_proxy, client, _refreshable):
+            await _record_user(store=True)
+            other, other_record = await _token_of_another_user()
+            await client.authenticate(other)
+
+            assert await _client.query(client, _WHO) == [other_record, _EXCHANGE_ACCESS]
 
 
 #: A record access method whose tokens last one second, without refresh tokens.

@@ -1032,6 +1032,8 @@ class SurrealDBConnectionManager:
         websocket = url.startswith(("ws://", "wss://"))
         policy = _reconnect_policy(cls.__reconnect) if shared and websocket else None
         client: Any = None
+        # The guard the configured credentials ask whether to sign the client in (set once it is installed).
+        guards: list[_client._Guard] = []
         try:
             if shared:
                 assert user is not None
@@ -1039,7 +1041,9 @@ class SurrealDBConnectionManager:
                 client = _new_sdk_client(
                     url,
                     embedded=False,
-                    auth=_configured_provider(user, password),
+                    auth=_configured_provider(
+                        user, password, declines=lambda: bool(guards) and guards[0].declines_configured()
+                    ),
                     renew_access=renew_access,
                     reconnect=policy,
                 )
@@ -1053,7 +1057,9 @@ class SurrealDBConnectionManager:
                 # Before connect(): from its first event on, the guard follows the client's connection (v0.51.0).
                 # HTTP clients only keep their state.
                 guarded = _client.guard(client, sdk_reconnect=policy is not None, epoch=epoch, dropped=_DROPPED_TEXT, owner=cls)
-                _client.track(client, epoch=epoch, owner=cls, renew_access=renew_access)
+                if guarded is not None:
+                    guards.append(guarded)
+                _client.track(client, epoch=epoch, owner=cls, renew_access=renew_access, user=user)
             if embedded:
                 await client.connect()
             # WebSocket connections require explicit connect(); a shared one signs in as the configured user there.
@@ -1388,8 +1394,9 @@ class SurrealDBConnectionManager:
     async def _guard_lost(
         cls, client: Any, state: _client.ClientState, start: IdentityStamp | None
     ) -> BaseException | _client.Undecided | None:
-        """The reconnected *client* does not run as the identity the manager put on it (*start*, the stamp the check
-        read): decided by what that was, and by the stored session as it is now.
+        """*client* does not run as the identity the manager put on it (*start*, the stamp the check read) — after a
+        reconnect, after an identity the SDK noted outside one, or, over HTTP, holding the configured identity's token
+        instead of a session: decided by what that was, and by the stored session as it is now.
 
         - the stored session: put back on the client (``authenticate``), then confirmed; refused by the server, it is
           forgotten — unless another one was stored meanwhile — and the client replaced: every request of the
@@ -4743,16 +4750,25 @@ def _reconnect_policy(setting: bool | ReconnectPolicy) -> ReconnectPolicy | None
     return ReconnectPolicy() if setting else None
 
 
-def _configured_provider(user: str, password: str) -> Callable[[], Awaitable[Any]]:
+def _configured_provider(
+    user: str, password: str, *, declines: Callable[[], bool] | None = None
+) -> Callable[[], Awaitable[Any]]:
     """The ``auth=`` of a shared client (v0.51.0): a coroutine function returning the configured user's sign-in
     credentials, which the SDK calls each time it signs the client in (when it connects, and to renew its token).
 
     A function rather than the credentials themselves, so that every sign-in is a fresh one. The closure is the one
     place the client keeps the credentials; its ``repr`` is the function's and holds no password.
+
+    :param declines: asked before the credentials are given: when it answers ``True`` (a WebSocket client that carries
+        another identity the manager put on it, or is being given one: ``_client._Guard.declines_configured``), they
+        are not given and nothing is signed in.
+    :raises _client.ConfiguredSigninDeclined: the credentials were declined.
     """
     credentials: dict[str, Any] = _encoding.encode({"username": user, "password": password})
 
     async def configured_credentials() -> Any:
+        if declines is not None and declines():
+            raise _client.ConfiguredSigninDeclined("The client carries another identity than the configured user's.")
         return dict(credentials)  # a copy: nothing the SDK does to it reaches the next sign-in
 
     return configured_credentials
