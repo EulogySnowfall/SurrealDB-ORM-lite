@@ -10,7 +10,20 @@ The following versions of Surreal-ORM-Lite are currently supported with security
 | 0.40.x  | Deprecated, security fixes only |
 | < 0.40  | :x:                             |
 
-`0.50.x` runs on the official SDK 3.0; `0.40.x` is the SDK 2.0 line, deprecated, and receives security fixes only.
+`0.50.x` and the releases that follow it (`0.51.x`, …) run on the official SDK 3.0; `0.40.x` is the SDK 2.0 line,
+deprecated, and receives security fixes only.
+
+## Connection resilience
+
+Since 0.51.0, a WebSocket connection reconnects through the official SDK. A request never runs under another identity
+than the one the ORM put on the client: after a reconnect the ORM confirms the connection's identity with the server
+before any request runs, a stored session that was replaced or cleared meanwhile is never resumed, and an identity that
+cannot be confirmed is lost (`store=False`) or replaced. A request caught by a WebSocket drop on a `reconnect=False`
+connection is refused before anything is sent, with a retryable error. A request that may have run is never replayed
+(`may_have_run`); an HTTP request refused with 401, which the server answers before running anything, is made at most
+once more. The configured user is signed in through the SDK only, and no shared SDK client holds a refresh token: the
+ORM spends the stored one, once, and forgets a refused one. Tokens reach callbacks as `AuthTokens`, whose `repr()`
+redacts them, and are never written to a message, a log or a `repr()`.
 
 ## Embedded Engine
 
