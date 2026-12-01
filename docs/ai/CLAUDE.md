@@ -39,6 +39,10 @@ SurrealDBConnectionManager.set_connection(
   `close_all_connections()` (every client), or `async with SurrealDBConnectionManager():` around the work.
 - Several databases: `add_connection(name, url=…, …)`, a model's `SurrealConfigDict(connection=name)`, and
   `async with SurrealDBConnectionManager.using(name):` to redirect a block.
+- Since v0.51.0 a dropped WebSocket reconnects by default and waiting requests resume on the same client; one in
+  flight at the drop raises a retryable `SurrealDbConnectionError` (check `may_have_run` before replaying a write).
+  Persist renewed tokens from `on("auth", …)`; change identity with the manager's methods, never on `get_client()`
+  ([connection resilience](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)).
 
 ## Models and idioms
 
@@ -219,7 +223,7 @@ assert missing and duplicate
 - `SurrealDbError`: the database refused or failed an operation. Subclasses: `SurrealDbNotFoundError` (no such
   record or resource), `SurrealDbConflictError` (a retryable transaction conflict) and `SurrealDbAuthenticationError`
   (sign-in, sign-up, tokens).
-- `SurrealDbConnectionError`: the connection cannot be made, or a URL the SDK refuses.
+- `SurrealDbConnectionError`: the connection cannot be made, or a URL the SDK refuses (see `retryable`, `may_have_run`).
 - `SurrealDbValidationError`: data refused before it is sent. Pydantic's `ValidationError` comes from building a
   model; `ValueError` and `TypeError` from a wrong argument, before any request.
 

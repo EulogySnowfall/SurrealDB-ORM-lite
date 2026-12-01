@@ -20,7 +20,7 @@ import pytest
 
 from surreal_orm_lite import BaseSurrealModel, SurrealDBConnectionManager, _client
 from surreal_orm_lite.enum import LiveAction
-from surreal_orm_lite.exceptions import SurrealDbError, SurrealDbNotFoundError
+from surreal_orm_lite.exceptions import SurrealDbConnectionError, SurrealDbError, SurrealDbNotFoundError
 from tests.conftest import orm_client
 
 
@@ -851,15 +851,87 @@ class TestKillWithoutAConnectionE2E:
         async with orm_client(TABLE) as client:
             await _define_table(client)
 
+            started = asyncio.Event()
+
             async def watch_forever() -> None:
                 async with Watched.objects().watch() as stream:
+                    started.set()
                     async for _ in stream:
                         pass
 
             watcher = asyncio.create_task(watch_forever())
-            await asyncio.sleep(0.3)
+            # Closed once the stream is open, never on a timer: a close landing during the start is another case
+            # (the two tests below), and a loaded CI runner can take longer than any fixed delay to start it.
+            waiting = asyncio.ensure_future(started.wait())
+            await asyncio.wait({watcher, waiting}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            waiting.cancel()
+            assert started.is_set(), watcher.exception() if watcher.done() else "the stream did not start"
             await SurrealDBConnectionManager.close_connection()
             await asyncio.wait_for(watcher, timeout=10)
+            assert SurrealDBConnectionManager.is_connected() is False
+
+    @pytest.mark.asyncio
+    async def test_live_answer_landing_during_close_connection_fails_the_start(self) -> None:
+        """The server answers the ``LIVE SELECT`` while ``close_connection()`` is closing the socket: the
+        teardown has already released the connection's readers, so the start must fail instead of opening a
+        stream nothing would ever end (it used to wait forever)."""
+        async with orm_client(TABLE) as client:
+            await _define_table(client)
+            stream = Watched.objects().watch()
+            real_start = stream._starter
+            answered = asyncio.Event()
+
+            async def late_answer(sdk_client: Any) -> UUID:
+                live_id = await real_start(sdk_client)
+                answered.set()
+                while SurrealDBConnectionManager.is_connected():
+                    await asyncio.sleep(0)
+                return live_id
+
+            stream._starter = late_answer
+
+            async def watch_forever() -> None:
+                async with stream:
+                    async for _ in stream:
+                        pass
+
+            watcher = asyncio.create_task(watch_forever())
+            await asyncio.wait_for(answered.wait(), timeout=10)
+            await SurrealDBConnectionManager.close_connection()
+            with pytest.raises(SurrealDbConnectionError, match=r"close_connection\(\)") as caught:
+                await asyncio.wait_for(watcher, timeout=10)
+            assert caught.value.retryable is False
+            assert stream.is_active is False
+            assert SurrealDBConnectionManager.is_connected() is False
+
+    @pytest.mark.asyncio
+    async def test_close_connection_during_watch_start_fails_the_start_and_does_not_reconnect(self) -> None:
+        """What CI met on a loaded runner: ``close_connection()`` landing while the stream's start is still waiting
+        for its answer. The start fails with the connection error, and nothing reopens a connection."""
+        async with orm_client(TABLE) as client:
+            await _define_table(client)
+            stream = Watched.objects().watch()
+            real_start = stream._starter
+            sent = asyncio.Event()
+
+            async def slow_start(sdk_client: Any) -> UUID:
+                sent.set()
+                await _client.query(sdk_client, "SLEEP 3s;")
+                return await real_start(sdk_client)
+
+            stream._starter = slow_start
+
+            async def watch_once() -> None:
+                async with stream:
+                    pytest.fail("the stream must not start on a connection closed under it")
+
+            watcher = asyncio.create_task(watch_once())
+            await asyncio.wait_for(sent.wait(), timeout=10)
+            await asyncio.sleep(0.2)
+            await SurrealDBConnectionManager.close_connection()
+            with pytest.raises(SurrealDbConnectionError):
+                await asyncio.wait_for(watcher, timeout=10)
+            assert stream.is_active is False
             assert SurrealDBConnectionManager.is_connected() is False
 
     @pytest.mark.asyncio
@@ -993,7 +1065,13 @@ class TestKillOnADroppedConnectionUnit:
     @staticmethod
     def _serve(monkeypatch: pytest.MonkeyPatch, client: Any) -> None:
         SurrealDBConnectionManager.set_connection(
-            url="ws://unused.invalid/rpc", user="root", password="root", namespace="ns", database="db"
+            url="ws://unused.invalid/rpc",
+            user="root",
+            password="root",
+            namespace="ns",
+            database="db",
+            reconnect=False,
+            renew_access=False,
         )
         monkeypatch.setattr(SurrealDBConnectionManager, "_cached_client", classmethod(lambda cls: client))
 

@@ -8,7 +8,7 @@ Deliberately named ``typing_examples`` rather than ``test_*`` so pytest does not
 the assertions here are made by mypy, not at runtime.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, assert_type
@@ -29,6 +29,8 @@ from surreal_orm_lite import (
     BoundIncluded,
     Computed,
     ConnectionConfig,
+    ConnectionEvent,
+    ConnectionStatus,
     Count,
     DatabaseIntrospector,
     Duration,
@@ -50,6 +52,7 @@ from surreal_orm_lite import (
     QueryCache,
     QuerySet,
     Range,
+    ReconnectPolicy,
     SchemaMode,
     SchemaState,
     SearchHighlight,
@@ -57,6 +60,8 @@ from surreal_orm_lite import (
     SearchScore,
     Subquery,
     SurrealConfigDict,
+    SurrealDbAuthenticationError,
+    SurrealDbConnectionError,
     SurrealDBConnectionManager,
     SurrealFunc,
     TableState,
@@ -410,6 +415,23 @@ def multi_database_forms() -> None:
     assert_type(RoutedMember.get_connection_name(), str)
     assert_type(ConnectionConfig("mem://", None, None, "t", "t"), ConnectionConfig)
     assert_type(ConnectionConfig(url="ws://h/rpc", user="u", password="p", namespace="n", database="d").url, str)
+
+
+def resilience_settings_forms() -> None:
+    """v0.51.0: ``reconnect=``/``renew_access=`` are keyword-only and typed; ``ConnectionConfig`` carries them."""
+    policy = ReconnectPolicy(attempts=None, delay=0.05, max_delay=0.2)
+    assert_type(policy.attempts, int | None)
+    assert_type(policy.delay, float)
+    SurrealDBConnectionManager.set_connection("ws://h/rpc", "u", "p", "n", "d", reconnect=policy, renew_access=False)
+    SurrealDBConnectionManager.set_connection("ws://h/rpc", "u", "p", "n", "d", reconnect=False)
+    SurrealDBConnectionManager.add_connection(
+        "z", url="ws://h/rpc", user="u", password="p", namespace="n", database="d", reconnect=True, renew_access=True
+    )
+    config = SurrealDBConnectionManager.get_config("z")
+    if config is not None:
+        assert_type(config.reconnect, bool | ReconnectPolicy)
+        assert_type(config.renew_access, bool)
+    assert_type(ConnectionConfig("mem://", None, None, "t", "t", policy, False), ConnectionConfig)
 
 
 async def multi_database_blocks() -> None:
@@ -865,3 +887,55 @@ async def live_uuid_forms() -> None:
     assert_type(started, LiveModelStream[Person])
     assert_type(started.live_id, UUID | None)
     await started.stop()
+
+
+def connection_error_flags(error: SurrealDbConnectionError) -> tuple[bool, bool, AuthTokens | None]:
+    """v0.51.0: ``retryable``, ``may_have_run`` and ``tokens`` are declared on ``SurrealDbConnectionError``."""
+    assert_type(error.retryable, bool)
+    assert_type(error.may_have_run, bool)
+    assert_type(error.tokens, AuthTokens | None)
+    tokens: AuthTokens | None = error.tokens
+    return error.retryable, error.may_have_run, tokens
+
+
+def authentication_error_tokens(error: SurrealDbAuthenticationError) -> AuthTokens | None:
+    """v0.51.0: ``tokens`` is declared on ``SurrealDbAuthenticationError``."""
+    assert_type(error.tokens, AuthTokens | None)
+    tokens: AuthTokens | None = error.tokens
+    return tokens
+
+
+def connection_status_and_events() -> Callable[[], None]:
+    """v0.51.0: ``get_status()`` answers a ``ConnectionStatus``; ``on()`` takes a ``ConnectionEvent`` and returns the
+    function that unregisters the listener."""
+    assert_type(SurrealDBConnectionManager.get_status(), ConnectionStatus)
+    status: ConnectionStatus = SurrealDBConnectionManager.get_status()
+    event: ConnectionEvent = "reconnecting"
+
+    def on_connected(server_version: str) -> None:
+        print(status, server_version)
+
+    async def on_auth(tokens: AuthTokens | None) -> None:
+        print(tokens is None)
+
+    SurrealDBConnectionManager.on(event, lambda: None)
+    SurrealDBConnectionManager.on("auth", on_auth)
+    stop = SurrealDBConnectionManager.on("connected", on_connected)
+    assert_type(stop, Callable[[], None])
+    return stop
+
+
+async def auth_result_and_token_operations() -> None:
+    """v0.51.0: ``AuthResult`` unpacks and indexes as the full SurrealDB-ORM's ``(user, token)`` pair and reads its
+    tokens as properties; ``refresh_access_token()`` answers an ``AuthResult`` of the model; the manager's token
+    operations."""
+    user, token = await AuthenticatedUserMixin.signin(email="a@b.c", password="p")
+    print(user, token)
+    result = await AuthenticatedUserMixin.signup(email="a@b.c", password="p")
+    first = result[0]
+    print(first, len(result), list(result))
+    assert_type(result.token, str)
+    assert_type(result.refresh_token, str | None)
+    assert_type(await AuthenticatedUserMixin.refresh_access_token("r"), AuthResult[AuthenticatedUserMixin])
+    assert_type(await SurrealDBConnectionManager.refresh_tokens(), AuthTokens)
+    await SurrealDBConnectionManager.revoke_tokens()

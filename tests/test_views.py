@@ -3725,6 +3725,7 @@ class TestViewPermissionsE2E:
                 rows = await MvStats.objects().exec()
             finally:
                 await SurrealDBConnectionManager.invalidate()
+            client = await SurrealDBConnectionManager.get_client()  # invalidate() replaced it (v0.51.0)
             assert rows == []
             assert (await _tables(client))["mv_order_stats"] == _MV_STATS_RENDERED
         for raised, kind_ in ((define, "definition"), (remove, "removal")):

@@ -72,6 +72,7 @@ from .exceptions import (
 if TYPE_CHECKING:
     from .connection_manager import SurrealDBConnectionManager
     from .model_base import BaseSurrealModel
+    from .resilience import IdentityStamp
 
 __all__ = ["LiveIterator", "LiveModelStream", "LiveStream", "ModelChangeEvent", "ReconnectCallback"]
 
@@ -244,9 +245,15 @@ def recv_task_of(client: Any) -> asyncio.Task[Any] | None:
 
 def is_dead(client: Any) -> bool:
     """Whether *client*'s WebSocket has dropped, or the ORM retired it (v0.50.0: it refuses every request, and its
-    reader is gone once it is closed). An HTTP client never is: it holds no socket."""
+    reader is gone once it is closed). An HTTP client never is: it holds no socket.
+
+    A shared WebSocket client the SDK reconnects behind the manager's guard (v0.51.0) is dead only once it refuses
+    its requests (the SDK gave up, or the guard replaced it): while it reconnects, its requests wait.
+    """
     if _client.is_retired(client):
         return True
+    if _client.replays(client):
+        return False
     task = recv_task_of(client)
     return task is not None and task.done()
 
@@ -705,7 +712,7 @@ class LiveStream:
         self._resubscribing: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         # The identity stamp of the client the live query was opened on (see _check_identity).
-        self._identity: tuple[str, bool] | None = None
+        self._identity: IdentityStamp | None = None
 
     @property
     def table(self) -> str:
@@ -734,7 +741,12 @@ class LiveStream:
         return SurrealDBConnectionManager._manager_for()
 
     async def start(self) -> LiveStream:
-        """Open the subscription. Calling it on a running stream is a no-op."""
+        """Open the subscription. Calling it on a running stream is a no-op.
+
+        :raises SurrealDbConnectionError: the connection was closed or lost before the server answered the
+            ``LIVE SELECT`` — or, the answer landing as it closed, before the stream could read it (v0.51.0): no
+            subscription is left to read or kill.
+        """
         if self._live_id is not None:
             return self
         # Resolved once, before anything is opened; the stream keeps it until it stops (v0.29.0).
@@ -749,7 +761,15 @@ class LiveStream:
         self._manager = manager
         self._client = await manager.get_client()
         self._identity = manager._identity_of(self._client)
-        self._live_id = await self._starter(self._client)
+        live_id = await self._starter(self._client)
+        refused = _client.refusal(self._client)
+        if refused is not None:
+            # The client was retired while the LIVE SELECT was answered (close_connection(), reconnect(), a drop): the
+            # subscription died with its socket, and the teardown already released this connection's readers, so a
+            # reader registered now would wait forever. Fail the start as a request sent a moment later would.
+            mark_killed(live_id)
+            raise refused
+        self._live_id = live_id
         on_lost = self._schedule_resubscribe if self._auto_resubscribe else None
         # The connection owns the reader: its teardown, and only its teardown, releases it.
         owner = manager._connection_name or "default"
@@ -906,10 +926,21 @@ class LiveStream:
 
         The connection manager stamps each client with ``(fingerprint, replayable)`` whenever it
         sets the client's identity, the fingerprint covering what a connection is built from (url,
-        namespace, database, user, stored token). So: the client the stream started on must have
-        been replayable, its fingerprint must still be the replay identity, and the new *client*
-        must carry that same stamp. Settings changed and then restored count as no change. All of
-        it is read on *manager*, the stream's connection (v0.29.0): its settings and session.
+        namespace, database, user, and the stored token's identity: its claims, so a renewed token
+        or the same user signing in again is no change, v0.51.0). So: the client the stream started
+        on must have been replayable, its fingerprint must still be the replay identity, and the new
+        *client* must carry that same identity (``IdentityStamp.same_identity``). Settings changed
+        and then restored count as no change. All of it is read on *manager*, the stream's
+        connection (v0.29.0): its settings and session.
+
+        **The same client (v0.51.0, D19).** A shared client the SDK reconnects behind the manager's
+        guard comes back as the identity it had, or not at all: the guard fails closed otherwise.
+        So a resubscription on the very client the stream last subscribed on, while that client
+        still carries the very stamp the stream recorded (the whole :class:`IdentityStamp`, its
+        serial included: no identity was set on it since), is allowed whatever the stamp's
+        ``replayable`` says. That is what lets a ``store=False`` stream survive a drop. Checked
+        before a client is acquired on the client cached for the loop, and again on the client
+        acquired.
 
         :raises SurrealDbAuthenticationError: the stream started under an identity a reconnect
             cannot restore (``store=False``), or that identity is no longer the one a reconnect
@@ -917,6 +948,8 @@ class LiveStream:
             setter, or a session the server refused to replay).
         """
         started = self._identity
+        if self._on_same_client(manager, manager._cached_client() if client is None else client):
+            return
         if started is None or not started[1]:
             raise SurrealDbAuthenticationError(
                 f"The live query on {self._table!r} was opened under an identity the connection "
@@ -925,13 +958,23 @@ class LiveStream:
                 "different permissions."
             )
         moved = started[0] != manager._replay_identity()
-        if moved or (client is not None and manager._identity_of(client) != started):
+        if moved or (client is not None and not started.same_identity(manager._identity_of(client))):
             raise SurrealDbAuthenticationError(
                 f"The identity a new connection comes back as changed since the live query on "
                 f"{self._table!r} was opened (signin, signup, authenticate, invalidate, "
                 "clear_session, set_connection or a setter, or a refused session replay). It is not "
                 "resubscribed: the new subscription would run with different permissions."
             )
+
+    def _on_same_client(self, manager: type[SurrealDBConnectionManager], client: Any) -> bool:
+        """Whether *client* is the client the stream last subscribed on, reconnected by the SDK behind the guard and
+        still serving, and still carries the very stamp the stream recorded (:meth:`_check_identity`)."""
+        started = self._identity
+        if started is None or client is None or client is not self._client:
+            return False
+        if not _client.replays(client) or _client.is_retired(client):
+            return False
+        return manager._identity_of(client) == started
 
     async def _start_on(self, manager: type[SurrealDBConnectionManager], client: Any) -> UUID:
         """Run the starter, shielded: a stop() landing mid-request must not orphan its result."""

@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from surreal_orm_lite import BaseSurrealModel, SurrealDBConnectionManager, _client
+from surreal_orm_lite import BaseSurrealModel, ReconnectPolicy, SurrealDBConnectionManager, _client
 from surreal_orm_lite.exceptions import SurrealDbConnectionError
 from surreal_orm_lite.live import is_dead, recv_task_of
 from tests._proxy import CuttableProxy
@@ -42,15 +42,29 @@ def _direct_url() -> str:
 
 
 @contextlib.asynccontextmanager
-async def proxied(*tables: str) -> AsyncIterator[CuttableProxy]:
+async def proxied(
+    *tables: str, reconnect: bool | ReconnectPolicy = False, renew_access: bool = False
+) -> AsyncIterator[CuttableProxy]:
     """An ORM connection routed through a cuttable proxy, with ``tables`` defined and dropped.
+
+    *reconnect* and *renew_access* are the connection's resilience settings (v0.51.0). They default to ``False``: the
+    tests of this file pin the v0.50.x drop path (the ORM replaces a dropped client on the next call) and the absence
+    of renewal; a test of the v0.51.0 defaults passes them explicitly.
 
     Cleanup goes through a *direct* connection, so it works whatever state the test left the
     proxy in (cut, refusing, or closed).
     """
     tables = tables or (TABLE,)
     async with CuttableProxy() as proxy:
-        SurrealDBConnectionManager.set_connection(url=proxy.url(), user="root", password="root", namespace="ns", database="db")
+        SurrealDBConnectionManager.set_connection(
+            url=proxy.url(),
+            user="root",
+            password="root",
+            namespace="ns",
+            database="db",
+            reconnect=reconnect,
+            renew_access=renew_access,
+        )
         client = await SurrealDBConnectionManager.get_client()
         for table in tables:
             await client.query(f"REMOVE TABLE IF EXISTS {table}; DEFINE TABLE {table} SCHEMALESS;", {})
@@ -559,7 +573,13 @@ class TestResubscribeFailuresUnit:
         from surreal_orm_lite.live import LiveStream
 
         SurrealDBConnectionManager.set_connection(
-            url="ws://unused.invalid/rpc", user="root", password="root", namespace="ns", database="db"
+            url="ws://unused.invalid/rpc",
+            user="root",
+            password="root",
+            namespace="ns",
+            database="db",
+            reconnect=False,
+            renew_access=False,
         )
 
         async def _get_client(cls: Any) -> Any:
@@ -793,7 +813,13 @@ class TestResubscribeIdentityUnit:
         await SurrealDBConnectionManager.set_user("someone-else")
         await SurrealDBConnectionManager.set_user("root")
         SurrealDBConnectionManager.set_connection(
-            url="ws://unused.invalid/rpc", user="root", password="root", namespace="ns", database="db"
+            url="ws://unused.invalid/rpc",
+            user="root",
+            password="root",
+            namespace="ns",
+            database="db",
+            reconnect=False,
+            renew_access=False,
         )
         first.drop()
 
@@ -1026,7 +1052,13 @@ class TestReviewIdentityE2E:
 
         async with proxied() as proxy, Reconnected.objects().watch() as stream:
             SurrealDBConnectionManager.set_connection(
-                url=proxy.url(), user="root", password="root", namespace="ns", database="elsewhere"
+                url=proxy.url(),
+                user="root",
+                password="root",
+                namespace="ns",
+                database="elsewhere",
+                reconnect=False,
+                renew_access=False,
             )
             proxy.cut()
             with pytest.raises(SurrealDbAuthenticationError):
@@ -1060,7 +1092,13 @@ class TestOpenClientFailuresE2E:
         async with CuttableProxy() as proxy:
             proxy.refuse()
             SurrealDBConnectionManager.set_connection(
-                url=proxy.url(), user="root", password="root", namespace="ns", database="db"
+                url=proxy.url(),
+                user="root",
+                password="root",
+                namespace="ns",
+                database="db",
+                reconnect=False,
+                renew_access=False,
             )
             with pytest.raises(SurrealDbConnectionError) as excinfo:
                 await SurrealDBConnectionManager.get_client()
@@ -1080,7 +1118,7 @@ class TestOpenClientFailuresE2E:
             async def connect(self, url: str) -> None:
                 pass
 
-            async def signin(self, payload: Any) -> None:
+            async def use(self, namespace: str, database: str) -> None:
                 await asyncio.sleep(10)
 
             async def close(self) -> None:
@@ -1130,7 +1168,7 @@ class TestIdentityStampOnOpenUnit:
         closed: list[bool] = []
         self._fake_open(monkeypatch, closed)
 
-        async def _slow_replay(cls: Any, client: Any) -> None:
+        async def _slow_replay(cls: Any, client: Any, **_options: Any) -> None:
             await asyncio.sleep(10)
 
         monkeypatch.setattr(SurrealDBConnectionManager, "_replay_session", classmethod(_slow_replay))
@@ -1148,7 +1186,7 @@ class TestIdentityStampOnOpenUnit:
         closed: list[bool] = []
         self._fake_open(monkeypatch, closed)
 
-        async def _replay_while_someone_signs_in(cls: Any, client: Any) -> None:
+        async def _replay_while_someone_signs_in(cls: Any, client: Any, **_options: Any) -> None:
             await SurrealDBConnectionManager.set_user("mallory")  # e.g. a reconfigure meanwhile
 
         monkeypatch.setattr(SurrealDBConnectionManager, "_replay_session", classmethod(_replay_while_someone_signs_in))
@@ -1349,3 +1387,302 @@ class TestReviewCloseDuringOpenE2E:
             assert calls == []
             assert await _direct_lives() == {}
             await stream.stop()
+
+
+# ==================== v0.51.0 — live streams across an SDK reconnect (AC-11) ====================
+
+
+#: A fast SDK reconnect: its default number of attempts, short waits between them.
+_SDK_FAST = ReconnectPolicy(delay=0.05, max_delay=0.2)
+
+
+class _Status:
+    """The status events of a guarded client, read through the guard's internal observer hook."""
+
+    def __init__(self, client: Any) -> None:
+        self.reconnecting = asyncio.Event()
+        self.reconnected = asyncio.Event()
+        self.disconnected = asyncio.Event()
+        client._orm_guard.observers.append(self._on)
+
+    def _on(self, event: str) -> None:
+        if event == "reconnecting":
+            self.reconnecting.set()
+        elif event == "connected" and self.reconnecting.is_set():
+            self.reconnected.set()
+        elif event == "disconnected":
+            self.disconnected.set()
+
+
+def _open(kind: str, on_reconnect: Any) -> Any:
+    """A stream of *kind* on :class:`Reconnected`, not started: typed ``live()``, typed ``live()`` with a filter, or
+    ``watch(diff=True)``."""
+    if kind == "live":
+        return Reconnected.objects().live(on_reconnect=on_reconnect)
+    if kind == "live-filter":
+        return Reconnected.objects().filter(role="admin").live(on_reconnect=on_reconnect)
+    return Reconnected.objects().watch(diff=True, on_reconnect=on_reconnect)
+
+
+def _record_id(kind: str, event: Any) -> str:
+    """The id of the record a stream of *kind* reported."""
+    if kind == "watch-diff":
+        return str(event["record"].id)
+    return str(event.record_id).split(":", 1)[-1]
+
+
+@pytest.mark.usefixtures("fast_backoff")
+@pytest.mark.parametrize("kind", ["live", "live-filter", "watch-diff"])
+class TestStreamAcrossSdkReconnectE2E:
+    """AC-11: with the SDK's reconnect on, a stream resubscribes on the same client once it is back, and on a new
+    client after the SDK gave up."""
+
+    async def test_the_stream_resumes_on_the_same_client(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            status = _Status(client)
+            async with _open(kind, lambda old, new: calls.append((old, new))) as stream:
+                old = stream.live_id
+                before = proxy.connections
+                proxy.cut()
+                await _resubscribed(stream, old)
+
+                await Reconnected(id="after", name="x", role="admin").save()
+
+                assert _record_id(kind, await _next_within(stream)) == "after"
+                assert status.reconnected.is_set()
+                assert calls == [(old, stream.live_id)] and old != stream.live_id
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert proxy.connections == before + 1
+                assert list(await _direct_lives()) == [str(stream.live_id)]
+
+    async def test_the_stream_follows_the_reconnected_reader_through_a_second_cut(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            async with _open(kind, lambda old, new: calls.append((old, new))) as stream:
+                first = stream.live_id
+                proxy.cut()
+                await _resubscribed(stream, first)
+                second = stream.live_id
+                proxy.cut()
+                await _resubscribed(stream, second)
+
+                await Reconnected(id="twice", name="x", role="admin").save()
+
+                assert _record_id(kind, await _next_within(stream)) == "twice"
+                assert [old for old, _new in calls] == [first, second]
+                assert await SurrealDBConnectionManager.get_client() is client
+                assert list(await _direct_lives()) == [str(stream.live_id)]
+
+    async def test_the_stream_resumes_on_a_new_client_after_the_sdk_gave_up(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            status = _Status(client)
+            async with _open(kind, lambda old, new: calls.append((old, new))) as stream:
+                stream.reconnect_max_attempts = None
+                old = stream.live_id
+                proxy.refuse()
+                proxy.cut()
+                await asyncio.wait_for(status.disconnected.wait(), 10)
+                proxy.accept()
+                await _resubscribed(stream, old, timeout=10)
+
+                await Reconnected(id="later", name="x", role="admin").save()
+
+                assert _record_id(kind, await _next_within(stream)) == "later"
+                assert calls == [(old, stream.live_id)]
+                assert await SurrealDBConnectionManager.get_client() is not client
+                assert list(await _direct_lives()) == [str(stream.live_id)]
+
+    async def test_stop_during_the_sdk_reconnect_cancels_the_resubscription(self, kind: str) -> None:
+        calls: list[tuple[UUID, UUID]] = []
+        async with proxied(reconnect=_SDK_FAST) as proxy:
+            client = await SurrealDBConnectionManager.get_client()
+            status = _Status(client)
+            stream = await _open(kind, lambda old, new: calls.append((old, new))).start()
+            proxy.refuse()
+            proxy.cut()
+            await asyncio.wait_for(status.reconnecting.wait(), 10)
+
+            stopping = asyncio.ensure_future(stream.stop())
+            await asyncio.sleep(0.1)
+            proxy.accept()
+            await asyncio.wait_for(stopping, 10)
+            await asyncio.wait_for(status.reconnected.wait(), 10)
+            await asyncio.sleep(0.3)  # room for a resubscription that was not cancelled to show up
+
+            assert stream.is_active is False
+            assert calls == []
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert await _direct_lives() == {}
+
+
+# ==================== v0.51.0 — reconnect() without a gap ====================
+
+
+#: A request still running on the server when the test calls ``reconnect()``.
+_SLEEPING = "RETURN sleep(300ms);"
+#: A fast SDK reconnect, as the other v0.51.0 tests use.
+_FAST = ReconnectPolicy(delay=0.05, max_delay=0.2)
+
+
+async def _in_flight(client: Any, count: int) -> None:
+    """Until *count* ORM requests are in progress on *client*."""
+    async with asyncio.timeout(5):
+        while _client.in_flight(client) < count:
+            await asyncio.sleep(0.005)
+
+
+def _interactive(client: Any) -> bool:
+    """Whether the ORM's transactions on *client* are interactive (SurrealDB 3.x/4.x over WebSocket)."""
+    from surreal_orm_lite._sdk import Features
+
+    return bool(client.is_feature_supported(Features.TRANSACTIONS))
+
+
+def _http_url() -> str:
+    host = os.environ.get("SURREALDB_HOST", "localhost")
+    port = os.environ.get("SURREALDB_PORT", "8000")
+    return f"http://{host}:{port}"
+
+
+class TestGaplessReconnectE2E:
+    """AC-10: ``reconnect()`` publishes a new client at once and closes the previous one only once the requests in
+    progress on it ended; ``validate_connection()`` and the setters' ``reconnect=True`` still close at once."""
+
+    @pytest.mark.asyncio
+    async def test_requests_in_flight_finish_and_the_previous_client_is_closed_after(self) -> None:
+        manager = SurrealDBConnectionManager
+        async with proxied(reconnect=_FAST, renew_access=True):
+            previous = await manager.get_client()
+            calls = [asyncio.ensure_future(_client.query(previous, _SLEEPING)) for _ in range(10)]
+            await _in_flight(previous, 10)
+
+            client = await manager.reconnect()
+
+            assert client is not previous
+            assert await manager.get_client() is client
+            assert all(call.done() and call.exception() is None for call in calls), "every request finished first"
+            with pytest.raises(SurrealDbConnectionError) as caught:
+                await _client.query(previous, "RETURN 1;")
+            assert caught.value.retryable is False
+            assert await _client.query(client, "RETURN 1;") == 1
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_of_another_task_commits_before_the_close(self) -> None:
+        manager = SurrealDBConnectionManager
+        async with proxied(reconnect=_FAST, renew_access=True):
+            previous = await manager.get_client()
+            if not _interactive(previous):
+                pytest.skip("interactive transactions need SurrealDB 3.x")
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def writer() -> None:
+                async with manager.transaction() as tx:
+                    await tx.add(f"CREATE {TABLE}:drained SET name = 'kept';")
+                    entered.set()
+                    await release.wait()
+
+            task = asyncio.ensure_future(writer())
+            await asyncio.wait_for(entered.wait(), 5)
+            reconnecting = asyncio.ensure_future(manager.reconnect())
+            await asyncio.sleep(0.3)
+            assert not reconnecting.done(), "the close waits for the other task's transaction"
+            release.set()
+            await asyncio.wait_for(task, 5)
+            client = await asyncio.wait_for(reconnecting, 5)
+
+            assert await _client.query(client, f"SELECT VALUE name FROM {TABLE}:drained;") == ["kept"]
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_of_the_calling_task_is_not_waited_for(self) -> None:
+        manager = SurrealDBConnectionManager
+        async with proxied(reconnect=_FAST, renew_access=True):
+            loop = asyncio.get_running_loop()
+            with pytest.raises(SurrealDbConnectionError):
+                async with manager.transaction() as tx:
+                    await tx.add(f"CREATE {TABLE}:mine SET name = 'lost';")
+                    started = loop.time()
+                    # asyncio.timeout() keeps the call in this task (Python 3.11's wait_for() does not).
+                    async with asyncio.timeout(5):
+                        await manager.reconnect()
+                    assert loop.time() - started < 2
+            client = await manager.get_client()
+            assert await _client.query(client, f"SELECT VALUE name FROM {TABLE}:mine;") == []
+
+    @pytest.mark.asyncio
+    async def test_after_the_drain_timeout_a_request_still_running_is_cut(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        manager = SurrealDBConnectionManager
+        monkeypatch.setattr(SurrealDBConnectionManager, "_reconnect_drain_timeout", 0.2)
+        async with proxied(reconnect=_FAST, renew_access=True):
+            previous = await manager.get_client()
+            slow = asyncio.ensure_future(_client.query(previous, "RETURN sleep(2s);"))
+            await _in_flight(previous, 1)
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+
+            await manager.reconnect()
+
+            assert loop.time() - started < 1.5
+            with pytest.raises(SurrealDbConnectionError) as caught:
+                await asyncio.wait_for(slow, 5)
+            assert caught.value.may_have_run is True
+
+    @pytest.mark.asyncio
+    async def test_a_new_client_that_cannot_open_leaves_the_previous_one_in_use(self) -> None:
+        manager = SurrealDBConnectionManager
+        async with proxied(reconnect=_FAST, renew_access=True) as proxy:
+            previous = await manager.get_client()
+            proxy.refuse()
+            with pytest.raises(SurrealDbConnectionError):
+                await manager.reconnect()
+            proxy.accept()
+            assert await manager.get_client() is previous
+            assert await _client.query(previous, "RETURN 1;") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call", ["validate_connection", "set_namespace"])
+    async def test_validation_and_setters_close_at_once_whatever_runs(self, call: str) -> None:
+        manager = SurrealDBConnectionManager
+        async with proxied(reconnect=_FAST, renew_access=True):
+            previous = await manager.get_client()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def holder() -> None:
+                with contextlib.suppress(SurrealDbConnectionError):
+                    async with manager.transaction() as tx:
+                        await tx.add(f"CREATE {TABLE}:held SET name = 'held';")
+                        entered.set()
+                        await release.wait()
+
+            task = asyncio.ensure_future(holder())
+            await asyncio.wait_for(entered.wait(), 5)
+            try:
+                if call == "validate_connection":
+                    assert await asyncio.wait_for(manager.validate_connection(), 1) is True
+                else:
+                    assert await asyncio.wait_for(manager.set_namespace("ns", reconnect=True), 1) is True
+                assert await manager.get_client() is not previous
+            finally:
+                release.set()
+                await asyncio.wait_for(task, 5)
+
+    @pytest.mark.asyncio
+    async def test_over_http_requests_in_flight_finish_too(self) -> None:
+        manager = SurrealDBConnectionManager
+        manager.set_connection(url=_http_url(), user="root", password="root", namespace="ns", database="db")
+        try:
+            previous = await manager.get_client()
+            calls = [asyncio.ensure_future(_client.query(previous, _SLEEPING)) for _ in range(5)]
+            await _in_flight(previous, 5)
+
+            client = await manager.reconnect()
+
+            assert client is not previous
+            assert all(call.done() and call.exception() is None for call in calls)
+            assert await _client.query(client, "RETURN 1;") == 1
+        finally:
+            await manager.close_connection()

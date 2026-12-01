@@ -486,12 +486,18 @@ class TestSetConnectionCredentials:
             await SurrealDBConnectionManager.unset_connection()
 
     def test_signature(self) -> None:
-        """D1: positional order unchanged; the four settings after the URL default to ``None``."""
+        """D1: positional order unchanged; the four settings after the URL default to ``None``. v0.51.0 appends the
+        keyword-only ``reconnect`` and ``renew_access``, both ``True`` by default."""
         parameters = inspect.signature(SurrealDBConnectionManager.set_connection).parameters
-        assert list(parameters) == ["url", "user", "password", "namespace", "database"]
+        assert list(parameters) == ["url", "user", "password", "namespace", "database", "reconnect", "renew_access"]
         assert parameters["url"].default is inspect.Parameter.empty
+        for name in ("url", "user", "password", "namespace", "database"):
+            assert parameters[name].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD, name
         for name in ("user", "password", "namespace", "database"):
             assert parameters[name].default is None, name
+        for name in ("reconnect", "renew_access"):
+            assert parameters[name].kind is inspect.Parameter.KEYWORD_ONLY, name
+            assert parameters[name].default is True, name
 
 
 def _set_refused(url: str, *, credentials: bool) -> None:
@@ -934,6 +940,28 @@ class TestSelectionResetE2E:
                 await SurrealDBConnectionManager.get_client()
             assert SurrealDBConnectionManager.get_session_token() is None
             assert await SurrealDBConnectionManager.get_client() is client
+
+    async def test_a_refused_replay_is_never_renewed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """v0.51.0 renews a refused stored session on a server URL's new client only: the embedded engine keeps its
+        v0.25.0 path (spec §5.6), even with a refresh token stored and a server that would renew it."""
+        async with embedded() as client:
+            renewals: list[Any] = []
+
+            async def renew_on_client(cls: Any, *args: Any) -> Any:
+                renewals.append(args)  # pragma: no cover - the assertion below fails first
+                raise AssertionError("the embedded engine never renews")
+
+            monkeypatch.setattr(SurrealDBConnectionManager, "_renew_on_client", classmethod(renew_on_client))
+            default = default_connection_class()
+            default._SurrealDBConnectionManager__session_token = "not-a-token"  # type: ignore[attr-defined]
+            default._SurrealDBConnectionManager__refresh_token = "a-refresh-token"  # type: ignore[attr-defined]
+            _mark_selection_stale()
+            with pytest.raises(SurrealDbAuthenticationError, match="restoring the session"):
+                await SurrealDBConnectionManager.get_client()
+            assert renewals == []
+            assert SurrealDBConnectionManager.get_session_token() is None
+            assert SurrealDBConnectionManager.get_refresh_token() is None
+            assert await SurrealDBConnectionManager.get_client() is client
             assert await SurrealDBConnectionManager.info() is None
 
     async def test_a_connection_failure_during_the_replay_keeps_the_selection_stale(
@@ -943,10 +971,10 @@ class TestSelectionResetE2E:
             dropped = [True]
             real_replay = SurrealDBConnectionManager._replay_session
 
-            async def replay(cls: Any, target: Any) -> None:
+            async def replay(cls: Any, target: Any, **options: Any) -> None:
                 if dropped[0]:
                     raise SurrealDbConnectionError("The connection dropped while restoring the session.")
-                await real_replay(target)
+                await real_replay(target, **options)
 
             monkeypatch.setattr(SurrealDBConnectionManager, "_replay_session", classmethod(replay))
             calls = _record_calls(monkeypatch, "invalidate", "use")
@@ -2932,8 +2960,16 @@ class TestConcurrentBindEmbeddedE2E:
             calls = _record_calls(monkeypatch, "signin", "signup", "authenticate", "invalidate", "use")
             urls = _count_constructions(monkeypatch, refuse_servers=True)
             monkeypatch.setattr(SurrealDBConnectionManager, "_embedded_guard", switching_guard)
-            with pytest.raises(SurrealDbConnectionError, match="Can't connect to the database"):
+            with pytest.raises((SurrealDbConnectionError, SurrealDbAuthenticationError)) as caught:
                 await calls_by_method[method]()
+            if method == "invalidate":
+                # v0.51.0: invalidate() on a server opens a new client; its failure is the cause (spec §5.6).
+                assert type(caught.value) is SurrealDbAuthenticationError
+                assert isinstance(caught.value.__cause__, SurrealDbConnectionError)
+                assert str(caught.value.__cause__) == "Can't connect to the database."
+            else:
+                assert type(caught.value) is SurrealDbConnectionError
+                assert "Can't connect to the database" in str(caught.value)
             assert urls == ["ws://127.0.0.1:1/rpc"]
             assert _calls_of(calls, client) == []
 

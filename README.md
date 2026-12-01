@@ -122,61 +122,62 @@ find every guide listed there.
 
 ## Features
 
-| Feature                                                                                                                                       | Status |
-| --------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
-| Async/await support                                                                                                                           | ✅     |
-| Pydantic validation                                                                                                                           | ✅     |
-| CRUD operations                                                                                                                               | ✅     |
-| QuerySet with filters                                                                                                                         | ✅     |
-| Django-style lookups                                                                                                                          | ✅     |
-| Custom primary keys                                                                                                                           | ✅     |
-| HTTP connections                                                                                                                              | ✅     |
-| WebSocket connections                                                                                                                         | ✅     |
-| Aggregations                                                                                                                                  | ✅     |
-| GROUP BY                                                                                                                                      | ✅     |
-| Model Signals                                                                                                                                 | ✅     |
-| Raw SurrealQL queries                                                                                                                         | ✅     |
-| Q Objects (OR/AND/NOT)                                                                                                                        | ✅     |
-| Parameterized filters                                                                                                                         | ✅     |
-| Bulk operations                                                                                                                               | ✅     |
-| `-field` ordering                                                                                                                             | ✅     |
-| Relations & Graph                                                                                                                             | ✅     |
-| FETCH clause                                                                                                                                  | ✅     |
-| Transactions (`tx=`)                                                                                                                          | ✅     |
-| upsert / get_or_create                                                                                                                        | ✅     |
-| patch / atomic ops                                                                                                                            | ✅     |
-| Retry on conflict                                                                                                                             | ✅     |
-| Server-side functions                                                                                                                         | ✅     |
-| Computed fields                                                                                                                               | ✅     |
-| Stored `fn::` calls                                                                                                                           | ✅     |
-| JWT / record auth                                                                                                                             | ✅     |
-| Model-level auth mixin                                                                                                                        | ✅     |
-| Field aliases & DX (sub-model aliases included)                                                                                               | ✅     |
-| Live queries (raw)                                                                                                                            | ✅     |
-| Typed live queries                                                                                                                            | ✅     |
-| Live auto-resubscribe                                                                                                                         | ✅     |
-| Change feeds (CDC)                                                                                                                            | ✅     |
-| Typed edges (`insert_relation`)                                                                                                               | ✅     |
-| Custom table name                                                                                                                             | ✅     |
-| Rich field types (datetime, date, duration, decimal, uuid, bytes, set, range)                                                                 | ✅     |
-| Geospatial fields (nearby, distance, spatial lookups)                                                                                         | ✅     |
-| Embedded engine (mem://, surrealkv://) & test fixtures                                                                                        | ✅     |
-| Time travel (`as_of()`, versioned storage)                                                                                                    | ✅     |
-| Subqueries (`Subquery`, a QuerySet as a filter value)                                                                                         | ✅     |
-| Query cache (`cache()`, TTL, invalidated by ORM writes)                                                                                       | ✅     |
-| Multiple databases (named connections, `using()`)                                                                                             | ✅     |
-| Schema introspection (`DatabaseIntrospector`, `generate_models_from_db()`)                                                                    | ✅     |
-| Server-side events & function DDL (`Event`, `define_function()`)                                                                              | ✅     |
-| Materialized views (`view_query`, `define_view()`, read-only)                                                                                 | ✅     |
-| Relation constraints (`relation_in`, `define_relation()`, `TYPE RELATION`)                                                                    | ✅     |
-| Model table DDL (`define_table()`, `schema_mode`, `permissions`)                                                                              | ✅     |
-| Full-text search (`search()`, BM25 score and highlights)                                                                                      | ✅     |
-| Vector search (`similar_to()`, KNN, HNSW indexes)                                                                                             | ✅     |
-| Hybrid search (`hybrid_search()`, Reciprocal Rank Fusion)                                                                                     | ✅     |
-| Migrations (makemigrations / migrate / rollback)                                                                                              | ✅     |
-| Command line (`surreal-orm-lite`: migrations, inspectdb, shell)                                                                               | ✅     |
-| Test data factories (`ModelFactory`, `Faker`) & pytest plugin                                                                                 | ✅     |
-| Official SDK 3.0 & SurrealDB 4.x ([migration note](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/migrating-to-0.50.md)) | ✅     |
+| Feature                                                                                                                                                                                                                        | Status |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ |
+| Async/await support                                                                                                                                                                                                            | ✅     |
+| Pydantic validation                                                                                                                                                                                                            | ✅     |
+| CRUD operations                                                                                                                                                                                                                | ✅     |
+| QuerySet with filters                                                                                                                                                                                                          | ✅     |
+| Django-style lookups                                                                                                                                                                                                           | ✅     |
+| Custom primary keys                                                                                                                                                                                                            | ✅     |
+| HTTP connections                                                                                                                                                                                                               | ✅     |
+| WebSocket connections                                                                                                                                                                                                          | ✅     |
+| Aggregations                                                                                                                                                                                                                   | ✅     |
+| GROUP BY                                                                                                                                                                                                                       | ✅     |
+| Model Signals                                                                                                                                                                                                                  | ✅     |
+| Raw SurrealQL queries                                                                                                                                                                                                          | ✅     |
+| Q Objects (OR/AND/NOT)                                                                                                                                                                                                         | ✅     |
+| Parameterized filters                                                                                                                                                                                                          | ✅     |
+| Bulk operations                                                                                                                                                                                                                | ✅     |
+| `-field` ordering                                                                                                                                                                                                              | ✅     |
+| Relations & Graph                                                                                                                                                                                                              | ✅     |
+| FETCH clause                                                                                                                                                                                                                   | ✅     |
+| Transactions (`tx=`)                                                                                                                                                                                                           | ✅     |
+| upsert / get_or_create                                                                                                                                                                                                         | ✅     |
+| patch / atomic ops                                                                                                                                                                                                             | ✅     |
+| Retry on conflict                                                                                                                                                                                                              | ✅     |
+| Server-side functions                                                                                                                                                                                                          | ✅     |
+| Computed fields                                                                                                                                                                                                                | ✅     |
+| Stored `fn::` calls                                                                                                                                                                                                            | ✅     |
+| JWT / record auth                                                                                                                                                                                                              | ✅     |
+| Model-level auth mixin                                                                                                                                                                                                         | ✅     |
+| Field aliases & DX (sub-model aliases included)                                                                                                                                                                                | ✅     |
+| Live queries (raw)                                                                                                                                                                                                             | ✅     |
+| Typed live queries                                                                                                                                                                                                             | ✅     |
+| Live auto-resubscribe                                                                                                                                                                                                          | ✅     |
+| Change feeds (CDC)                                                                                                                                                                                                             | ✅     |
+| Typed edges (`insert_relation`)                                                                                                                                                                                                | ✅     |
+| Custom table name                                                                                                                                                                                                              | ✅     |
+| Rich field types (datetime, date, duration, decimal, uuid, bytes, set, range)                                                                                                                                                  | ✅     |
+| Geospatial fields (nearby, distance, spatial lookups)                                                                                                                                                                          | ✅     |
+| Embedded engine (mem://, surrealkv://) & test fixtures                                                                                                                                                                         | ✅     |
+| Time travel (`as_of()`, versioned storage)                                                                                                                                                                                     | ✅     |
+| Subqueries (`Subquery`, a QuerySet as a filter value)                                                                                                                                                                          | ✅     |
+| Query cache (`cache()`, TTL, invalidated by ORM writes)                                                                                                                                                                        | ✅     |
+| Multiple databases (named connections, `using()`)                                                                                                                                                                              | ✅     |
+| Schema introspection (`DatabaseIntrospector`, `generate_models_from_db()`)                                                                                                                                                     | ✅     |
+| Server-side events & function DDL (`Event`, `define_function()`)                                                                                                                                                               | ✅     |
+| Materialized views (`view_query`, `define_view()`, read-only)                                                                                                                                                                  | ✅     |
+| Relation constraints (`relation_in`, `define_relation()`, `TYPE RELATION`)                                                                                                                                                     | ✅     |
+| Model table DDL (`define_table()`, `schema_mode`, `permissions`)                                                                                                                                                               | ✅     |
+| Full-text search (`search()`, BM25 score and highlights)                                                                                                                                                                       | ✅     |
+| Vector search (`similar_to()`, KNN, HNSW indexes)                                                                                                                                                                              | ✅     |
+| Hybrid search (`hybrid_search()`, Reciprocal Rank Fusion)                                                                                                                                                                      | ✅     |
+| Migrations (makemigrations / migrate / rollback)                                                                                                                                                                               | ✅     |
+| Command line (`surreal-orm-lite`: migrations, inspectdb, shell)                                                                                                                                                                | ✅     |
+| Test data factories (`ModelFactory`, `Faker`) & pytest plugin                                                                                                                                                                  | ✅     |
+| Official SDK 3.0 & SurrealDB 4.x ([migration note](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/migrating-to-0.50.md))                                                                                  | ✅     |
+| Connection resilience (auto-reconnect, token renewal, events) ([guide](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)) | ✅     |
 
 ## Supported versions
 
@@ -205,53 +206,60 @@ Both projects target the same feature set; the difference is **how** (official S
 SDK) and **server support**. Everything below is on the lite roadmap via the official SDK 3.0
 — only the custom-SDK internals stay exclusive to the full ORM; the official SDK's in-process engine (section 26) is lite-only.
 
-| Feature                       | ORM-lite (official SDK)                                               | ORM (custom SDK)                          |
-| ----------------------------- | --------------------------------------------------------------------- | ----------------------------------------- |
-| Supported SurrealDB           | **2.6/2.7 + 3.2/3.3 + 4.0**                                           | 3.x only                                  |
-| CRUD & QuerySet               | ✅                                                                    | ✅                                        |
-| Aggregations & GROUP BY       | ✅                                                                    | ✅                                        |
-| Model Signals                 | ✅                                                                    | ✅                                        |
-| Bulk Operations               | ✅                                                                    | ✅                                        |
-| Q Objects (OR/AND/NOT)        | ✅                                                                    | ✅                                        |
-| Parameterized Filters         | ✅                                                                    | ✅                                        |
-| Relations & Graph             | ✅ (reverse, keyword edge fields, tx= on every write helper: v0.22.0) | ✅                                        |
-| FETCH clause                  | ✅                                                                    | ✅                                        |
-| Transactions (tx=)            | ✅ v0.8 (core), v0.9 QS                                               | ✅                                        |
-| Interactive tx (3.x native)   | ✅ v0.9                                                               | ✅                                        |
-| upsert / update_or_create     | ✅ v0.10.0                                                            | ✅                                        |
-| Atomic field/array operations | ✅ v0.11.0                                                            | ✅                                        |
-| Retry on conflict             | ✅ v0.12.0                                                            | ✅                                        |
-| SurrealFunc & server values   | ✅ v0.13.0                                                            | ✅                                        |
-| Computed fields               | ✅ v0.14.0                                                            | ✅                                        |
-| `call_function()` (`fn::`)    | ✅ v0.15.0                                                            | ✅                                        |
-| JWT Authentication            | ✅ v0.16.0 (connection)                                               | ✅                                        |
-| Model auth mixin              | ✅ v0.17.0                                                            | ✅                                        |
-| Field Aliases & DX            | ✅ v0.18.0                                                            | ✅                                        |
-| Live queries (raw notifs)     | ✅ v0.19.0                                                            | ✅                                        |
-| Typed live queries            | ✅ v0.20.0                                                            | ✅                                        |
-| Live auto-resubscribe / CDC   | ✅ v0.21.0                                                            | ✅                                        |
-| Native typed relations        | ✅ v0.22.0 (typed edge models)                                        | ✅ DDL only (TableType.RELATION)          |
-| Rich field types              | ✅ v0.23.0                                                            | ✅                                        |
-| Geospatial Fields             | ✅ v0.24.0                                                            | ✅                                        |
-| Embedded engine               | ✅ v0.25.0 (mem://, surrealkv://; rocksdb:// #233)                    | ❌ (HTTP/WebSocket only)                  |
-| Time travel (`VERSION`)       | ✅ v0.26.0 (`as_of()`)                                                | ❌                                        |
-| Subqueries                    | ✅ v0.27.0 (`Subquery`, a QuerySet in `filter()`)                     | ✅                                        |
-| Query Cache                   | ✅ v0.28.0 (`cache()`, `QueryCache`)                                  | ✅                                        |
-| Multi-database                | ✅ v0.29.0 (`add_connection()`, `using()`)                            | ✅                                        |
-| Schema Introspection          | ✅ v0.30.0 (`DatabaseIntrospector`, `generate_models_from_db()`)      | ✅                                        |
-| DEFINE EVENT                  | ✅ v0.31.0 (`Event`, `define_events()`, `ASYNC` on 3.x)               | ✅ migrations (`DefineEvent`)             |
-| `define_function()` (DDL)     | ✅ v0.31.0                                                            | ❌                                        |
-| Materialized views            | ✅ v0.32.0 (`view_query`, `define_view()`)                            | ✅                                        |
-| TYPE RELATION enforcement     | ✅ v0.33.0 (`relation_in`, `define_relation()`)                       | ✅ DDL (`TableType.RELATION`, migrations) |
-| Model table DDL               | ✅ v0.34.0 (`define_table()`)                                         | ✅                                        |
-| Full-Text Search              | ✅ v0.35.0 (`search()`)                                               | ✅                                        |
-| Vector Search (KNN/HNSW)      | ✅ v0.36.0 (`similar_to()`)                                           | ✅                                        |
-| Hybrid Search (RRF)           | ✅ v0.37.0 (`hybrid_search()`)                                        | ✅                                        |
-| Migrations & CLI              | ✅ v0.38.0 (migrations), ✅ v0.39.0 (CLI)                             | ✅                                        |
-| Test Fixtures & Factories     | ✅ v0.25.0 SurrealFixture; ✅ v0.40.0 factories                       | ✅                                        |
-| Retry, Logging, Metrics       | v0.51.0 (reconnect), v0.59.0 (logging, metrics)                       | ✅                                        |
-| Connection Pool               | post-GA (tentative)                                                   | ✅                                        |
-| Custom SDK / CBOR Protocol    | ❌ never                                                              | ✅                                        |
+| Feature                                                           | ORM-lite (official SDK)                                                                        | ORM (custom SDK)                               |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Supported SurrealDB                                               | **2.6/2.7 + 3.2/3.3 + 4.0**                                                                    | 3.x only                                       |
+| CRUD & QuerySet                                                   | ✅                                                                                             | ✅                                             |
+| Aggregations & GROUP BY                                           | ✅                                                                                             | ✅                                             |
+| Model Signals                                                     | ✅                                                                                             | ✅                                             |
+| Bulk Operations                                                   | ✅                                                                                             | ✅                                             |
+| Q Objects (OR/AND/NOT)                                            | ✅                                                                                             | ✅                                             |
+| Parameterized Filters                                             | ✅                                                                                             | ✅                                             |
+| Relations & Graph                                                 | ✅ (reverse, keyword edge fields, tx= on every write helper: v0.22.0)                          | ✅                                             |
+| FETCH clause                                                      | ✅                                                                                             | ✅                                             |
+| Transactions (tx=)                                                | ✅ v0.8 (core), v0.9 QS                                                                        | ✅                                             |
+| Interactive tx (3.x native)                                       | ✅ v0.9                                                                                        | ✅                                             |
+| upsert / update_or_create                                         | ✅ v0.10.0                                                                                     | ✅                                             |
+| Atomic field/array operations                                     | ✅ v0.11.0                                                                                     | ✅                                             |
+| Retry on conflict                                                 | ✅ v0.12.0                                                                                     | ✅                                             |
+| SurrealFunc & server values                                       | ✅ v0.13.0                                                                                     | ✅                                             |
+| Computed fields                                                   | ✅ v0.14.0                                                                                     | ✅                                             |
+| `call_function()` (`fn::`)                                        | ✅ v0.15.0                                                                                     | ✅                                             |
+| JWT Authentication                                                | ✅ v0.16.0 (connection)                                                                        | ✅                                             |
+| Model auth mixin                                                  | ✅ v0.17.0                                                                                     | ✅                                             |
+| Field Aliases & DX                                                | ✅ v0.18.0                                                                                     | ✅                                             |
+| Live queries (raw notifs)                                         | ✅ v0.19.0                                                                                     | ✅                                             |
+| Typed live queries                                                | ✅ v0.20.0                                                                                     | ✅                                             |
+| Live auto-resubscribe / CDC                                       | ✅ v0.21.0                                                                                     | ✅                                             |
+| Native typed relations                                            | ✅ v0.22.0 (typed edge models)                                                                 | ✅ DDL only (TableType.RELATION)               |
+| Rich field types                                                  | ✅ v0.23.0                                                                                     | ✅                                             |
+| Geospatial Fields                                                 | ✅ v0.24.0                                                                                     | ✅                                             |
+| Embedded engine                                                   | ✅ v0.25.0 (mem://, surrealkv://; rocksdb:// #233)                                             | ❌ (HTTP/WebSocket only)                       |
+| Time travel (`VERSION`)                                           | ✅ v0.26.0 (`as_of()`)                                                                         | ❌                                             |
+| Subqueries                                                        | ✅ v0.27.0 (`Subquery`, a QuerySet in `filter()`)                                              | ✅                                             |
+| Query Cache                                                       | ✅ v0.28.0 (`cache()`, `QueryCache`)                                                           | ✅                                             |
+| Multi-database                                                    | ✅ v0.29.0 (`add_connection()`, `using()`)                                                     | ✅                                             |
+| Schema Introspection                                              | ✅ v0.30.0 (`DatabaseIntrospector`, `generate_models_from_db()`)                               | ✅                                             |
+| DEFINE EVENT                                                      | ✅ v0.31.0 (`Event`, `define_events()`, `ASYNC` on 3.x)                                        | ✅ migrations (`DefineEvent`)                  |
+| `define_function()` (DDL)                                         | ✅ v0.31.0                                                                                     | ❌                                             |
+| Materialized views                                                | ✅ v0.32.0 (`view_query`, `define_view()`)                                                     | ✅                                             |
+| TYPE RELATION enforcement                                         | ✅ v0.33.0 (`relation_in`, `define_relation()`)                                                | ✅ DDL (`TableType.RELATION`, migrations)      |
+| Model table DDL                                                   | ✅ v0.34.0 (`define_table()`)                                                                  | ✅                                             |
+| Full-Text Search                                                  | ✅ v0.35.0 (`search()`)                                                                        | ✅                                             |
+| Vector Search (KNN/HNSW)                                          | ✅ v0.36.0 (`similar_to()`)                                                                    | ✅                                             |
+| Hybrid Search (RRF)                                               | ✅ v0.37.0 (`hybrid_search()`)                                                                 | ✅                                             |
+| Migrations & CLI                                                  | ✅ v0.38.0 (migrations), ✅ v0.39.0 (CLI)                                                      | ✅                                             |
+| Test Fixtures & Factories                                         | ✅ v0.25.0 SurrealFixture; ✅ v0.40.0 factories                                                | ✅                                             |
+| Retry, Logging, Metrics                                           | ✅ v0.51.0 (reconnect, token renewal), v0.59.0 (logging, metrics)                              | ✅                                             |
+| Auto-reconnect (WebSocket)                                        | ✅ v0.51.0 (on by default, `ReconnectPolicy`, `reconnect=`)                                    | ✅ (its SDK, not configurable)                 |
+| `refresh_access_token()`                                          | ✅ v0.51.0 (raises `SurrealDbAuthenticationError`)                                             | ✅ (raises `SurrealDbError` or `DoesNotExist`) |
+| `AuthResult` unpacking                                            | ✅ v0.51.0 (`user, token = result`)                                                            | ✅ (`user, token = result`)                    |
+| Connection status, events, token operations                       | ✅ v0.51.0 (`get_status()`, `on()`, `refresh_tokens()`, `revoke_tokens()`, `renew_access=`)    | ❌                                             |
+| `may_have_run`, `error.tokens`                                    | ✅ v0.51.0                                                                                     | ❌                                             |
+| `reconnect()` and live streams                                    | ends them (v0.21.0)                                                                            | resubscribes them                              |
+| Raw identity calls on a `get_client()` client, across a reconnect | not kept: the stored identity put back, a `store=False` one lost, a configured client replaced | replayed by its SDK                            |
+| Connection Pool                                                   | post-GA (tentative)                                                                            | ✅                                             |
+| Custom SDK / CBOR Protocol                                        | ❌ never                                                                                       | ✅                                             |
 
 **Choose ORM-lite** if you want the official SDK, minimal dependencies, support for SurrealDB
 2.x (2.6 / 2.7), 3.x (3.2 / 3.3) **and** 4.x (4.0), and a full feature roadmap built entirely on the official SDK.

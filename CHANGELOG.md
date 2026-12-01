@@ -5,6 +5,64 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.0] - 2026-11-30
+
+### Added
+
+- Connection resilience on the official SDK 3.0 ([#422](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/422)).
+  A dropped WebSocket reconnects through the SDK, the same on SurrealDB 2.x, 3.x and 4.x:
+  - `ReconnectPolicy` and the `reconnect=` setting (on by default) tune the attempts and the delays;
+    `ConnectionConfig` carries them.
+  - `renew_access=` (on by default): the configured user is renewed by the SDK before its token expires, over
+    WebSocket and HTTP, and the stored session is renewed by the ORM with its refresh token when the server refuses
+    it (SurrealDB 3.x and 4.x).
+  - `get_status()` and `on()` report the connection's state and events (`"reconnecting"`, `"connected"`,
+    `"disconnected"`, and `"auth"` with the renewed `AuthTokens`), on WebSocket connections.
+  - `refresh_tokens()`, `revoke_tokens()` and `refresh_access_token()`; `AuthResult` unpacks as `(user, token)`.
+  - `SurrealDbConnectionError.may_have_run` tells whether a request that failed had reached the transport; the
+    authentication errors carry `.tokens`.
+
+### Changed
+
+- A request made while a WebSocket connection is down waits for the reconnect (up to the policy's attempts, about a
+  minute by default) and then runs. With `ReconnectPolicy(attempts=None)` it waits until the server is back: bound it
+  with `asyncio.timeout()` if needed.
+- A request in flight at the drop raises `SurrealDbConnectionError` with `may_have_run=True` (still `retryable`); a
+  `commit()` in flight is `retryable=True` and `may_have_run=True`. Read `may_have_run` before retrying a write.
+- `get_client()` returns the same WebSocket client across a drop, and a kept client keeps working. A request caught by
+  a WebSocket drop on a `reconnect=False` connection is refused before anything is sent, with a retryable error.
+- After a reconnect the ORM confirms the connection's identity with the server before any request runs (one extra
+  round trip per reconnect). An identity set with raw SDK calls on a `get_client()` client (`signin()`,
+  `authenticate()`, the `token` setter) does not survive a reconnect: the ORM's stored identity is put back, a
+  `store=False` identity is lost, or a configured client is replaced.
+- An identity given with `store=False` survives a drop while its token is valid, and live streams opened under it are
+  resubscribed on the same client; it never comes back on a new client.
+- A stored session the server refuses when the connection comes back is forgotten and the requests that waited raise
+  `SurrealDbAuthenticationError`, unless its refresh token renews it (`renew_access=True`, SurrealDB 3.x and 4.x).
+  `renew_access=False` never spends the refresh token on its own; `refresh_tokens()` always does.
+- `signin()` and `signup()` on a server URL exchange the credentials on a short-lived connection, then authenticate the
+  shared connection with the access token: one more connection per call.
+- The configured user is signed in through the SDK and renewed before its token expires, also after `invalidate()`:
+  HTTP connections no longer fail after the server's token duration
+  ([#334](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/334)). `invalidate()` on a server URL replaces the
+  event loop's client with a new one; the previous client refuses further requests and an interactive transaction open
+  on it fails at its next statement.
+- An HTTP request refused with 401 is made once more, on a new client for the configured identity, or after renewing
+  the stored session; a second 401 raises as before.
+- `reconnect()` returns after the previous client drained (up to 30 s), instead of closing it at once. A live stream
+  resubscribes on the reconnected client, and after the same user signed in again.
+- An interactive transaction the connection lost fails before sending its next statement, with a retryable error.
+
+### Notes
+
+- No stored data changes. Upgrade guide and examples:
+  [Connections, section 42](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)
+  and `examples/v0.51.0_connection_resilience.ipynb`.
+- SurrealDB 2.x has no refresh tokens: `refresh_tokens()` and `revoke_tokens()` raise `SurrealDbAuthenticationError`
+  before anything is sent, and a refused stored session is forgotten. Status and events are WebSocket-only. On 2.x an
+  interactive transaction is buffered, so a reconnect does not affect it; on 3.x and 4.x it fails before sending.
+  A raw client that used the SDK's `let()` on 2.x cannot reconnect.
+
 ## [0.50.16] - 2026-11-30
 
 ### Removed

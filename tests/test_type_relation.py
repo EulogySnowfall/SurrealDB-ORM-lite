@@ -1866,6 +1866,7 @@ class TestRelationPermissionsE2E:
                 assert _sent(calls) == [_INFO]
             finally:
                 await SurrealDBConnectionManager.invalidate()
+            client = await SurrealDBConnectionManager.get_client()  # invalidate() replaced it (v0.51.0)
             assert "rel_likes" not in await _tables(client)
         assert type(raised.value) is SurrealDbAuthenticationError
         assert str(raised.value).startswith("Can't apply relation definition: 'rel_likes' -> ")
@@ -3383,7 +3384,31 @@ _COMPARISON_ROWS_34 = [
     ["Hybrid Search (RRF)", "✅ v0.37.0 (`hybrid_search()`)", "✅"],
     ["Migrations & CLI", "✅ v0.38.0 (migrations), ✅ v0.39.0 (CLI)", "✅"],
     ["Test Fixtures & Factories", "✅ v0.25.0 SurrealFixture; ✅ v0.40.0 factories", "✅"],
-    ["Retry, Logging, Metrics", "v0.51.0 (reconnect), v0.59.0 (logging, metrics)", "✅"],
+    # v0.51.0: the reconnect released, and the rows of its remaining differences with the full ORM.
+    ["Retry, Logging, Metrics", "✅ v0.51.0 (reconnect, token renewal), v0.59.0 (logging, metrics)", "✅"],
+    [
+        "Auto-reconnect (WebSocket)",
+        "✅ v0.51.0 (on by default, `ReconnectPolicy`, `reconnect=`)",
+        "✅ (its SDK, not configurable)",
+    ],
+    [
+        "`refresh_access_token()`",
+        "✅ v0.51.0 (raises `SurrealDbAuthenticationError`)",
+        "✅ (raises `SurrealDbError` or `DoesNotExist`)",
+    ],
+    ["`AuthResult` unpacking", "✅ v0.51.0 (`user, token = result`)", "✅ (`user, token = result`)"],
+    [
+        "Connection status, events, token operations",
+        "✅ v0.51.0 (`get_status()`, `on()`, `refresh_tokens()`, `revoke_tokens()`, `renew_access=`)",
+        "❌",
+    ],
+    ["`may_have_run`, `error.tokens`", "✅ v0.51.0", "❌"],
+    ["`reconnect()` and live streams", "ends them (v0.21.0)", "resubscribes them"],
+    [
+        "Raw identity calls on a `get_client()` client, across a reconnect",
+        "not kept: the stored identity put back, a `store=False` one lost, a configured client replaced",
+        "replayed by its SDK",
+    ],
     ["Connection Pool", "post-GA (tentative)", "✅"],
     ["Custom SDK / CBOR Protocol", "❌ never", "✅"],
 ]
@@ -3969,10 +3994,11 @@ class TestRoadmapTableDdl:
 
 
 #: README section 21, "Surviving a dropped connection": retrying a query in flight is the Beta's (issue #292).
+#: v0.51.0 (connection resilience) replaced the "planned for v0.51.0" sentence of #292 by what the release does.
 _RETRY_SENTENCE_292 = (
-    "A request that was already in flight when the socket dropped still fails — with a retryable "
-    "`SurrealDbConnectionError` since v0.50.0 (SDK 2.0 raised its own `KeyError`) — because retrying arbitrary queries "
-    "is planned for v0.51.0 (connection resilience)."
+    "A request that was already in flight when the socket dropped still fails, with a retryable "
+    "`SurrealDbConnectionError` whose `may_have_run` is `True` (it may have run on the server): the ORM never sends it "
+    "again"
 )
 
 

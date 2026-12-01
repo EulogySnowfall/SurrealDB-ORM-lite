@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import os
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -17,23 +17,27 @@ from surreal_orm_lite import (
     BaseSurrealModel,
     Computed,
     Index,
+    ReconnectPolicy,
     Subquery,
     SurrealConfigDict,
     SurrealDBConnectionManager,
     SurrealFunc,
     _client,
+    _sdk,
     computed,
 )
 from surreal_orm_lite._sdk import Features, UnsupportedFeatureError
 from surreal_orm_lite.concurrency import is_conflict_error
-from surreal_orm_lite.exceptions import SurrealDbConflictError, SurrealDbError
+from surreal_orm_lite.exceptions import SurrealDbConflictError, SurrealDbConnectionError, SurrealDbError
 from surreal_orm_lite.signals import post_delete, post_save
 from surreal_orm_lite.transaction import (
     _CANCELLED_AFTER_FAILURE,
+    _DROPPED_DURING_TRANSACTION,
     BufferedTransaction,
     InteractiveTransaction,
     Transaction,
 )
+from tests._proxy import CuttableProxy
 from tests._readme_tables import assert_server_header_sentence
 from tests.conftest import orm_client
 
@@ -2778,3 +2782,404 @@ class TestBodyRefusalInTransactionE2E:
         assert applied == TxBodyIndexed.index_ddl()
         assert list(info["indexes"]) == ["tx_body_indexed_name"]
         assert rows == []
+
+
+# ==================== Interactive transactions across a reconnect (v0.51.0, AC-12) ====================
+
+
+class _GuardedTxnClient(_FakeTxnClient):
+    """A :class:`_FakeTxnClient` carrying the manager's per-client guard state, whose reconnect generation a test
+    advances with :meth:`reconnects`. With ``server_error`` set, a query advances the generation first and then
+    raises it, as a statement answered by the server once the connection came back."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._orm_guard = _client._Guard(self, sdk_reconnect=True, epoch=0, dropped="dropped", owner=None)
+        self.server_error: BaseException | None = None
+        self.commit_error: BaseException | None = None
+
+    def reconnects(self) -> None:
+        self._orm_guard.on_reconnecting()
+
+    async def query_raw(self, sql: str, params: Any = None, session_id: Any = None, txn_id: Any = None) -> dict[str, Any]:
+        if self.server_error is not None:
+            self.reconnects()
+            self.calls.append(("query_raw", txn_id))
+            raise self.server_error
+        return await super().query_raw(sql, params, session_id, txn_id)
+
+    async def query(self, sql: str, vars: Any = None, session_id: Any = None, txn_id: Any = None) -> Any:
+        if self.server_error is not None:
+            self.reconnects()
+            self.calls.append(("query", txn_id))
+            raise self.server_error
+        return await super().query(sql, vars, session_id, txn_id)
+
+    async def commit(self, txn_id: Any, session_id: Any = None) -> None:
+        if self.commit_error is not None:
+            self.calls.append(("commit", txn_id))
+            raise self.commit_error
+        await super().commit(txn_id, session_id)
+
+
+def _assert_dropped(error: BaseException) -> None:
+    assert isinstance(error, SurrealDbConnectionError)
+    assert str(error) == _DROPPED_DURING_TRANSACTION
+    assert error.retryable is True and error.may_have_run is False
+
+
+class TestTransactionAcrossReconnectUnit:
+    """AC-12 on a fake guarded client: once the connection reconnected, every operation of an interactive transaction
+    begun before raises the retryable drop error, before anything is sent, and its cancel sends nothing."""
+
+    @pytest.mark.parametrize("operation", ["add", "run_read", "run_read_at", "commit"])
+    async def test_an_operation_after_a_reconnect_raises_before_sending(self, operation: str) -> None:
+        client = _GuardedTxnClient()
+        tx = InteractiveTransaction(client, "TXN")
+        client.reconnects()
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            if operation == "add":
+                await tx.add("CREATE User:1;")
+            elif operation == "run_read":
+                await tx.run_read("SELECT * FROM User;")
+            elif operation == "run_read_at":
+                await tx.run_read("LET $a = 1; SELECT * FROM User;", index=1)
+            else:
+                await tx.commit()
+
+        _assert_dropped(caught.value)
+        assert client.calls == []
+
+    async def test_the_cancel_of_a_transaction_the_connection_lost_sends_nothing(self) -> None:
+        client = _GuardedTxnClient()
+        tx = InteractiveTransaction(client, "TXN")
+        tx._note_cache_write(["User"])
+        client.reconnects()
+
+        await tx.cancel()
+
+        assert client.calls == []
+        assert tx._cache_written() == frozenset()
+
+    async def test_a_reconnect_reported_before_a_failed_statement_wins_at_the_commit(self) -> None:
+        client = _GuardedTxnClient()
+        client.err_envelope = {"result": [{"status": "ERR", "result": "boom"}]}
+        tx = InteractiveTransaction(client, "TXN")
+        with pytest.raises(SurrealDbError, match="rolled back"):
+            await tx.add("CREATE User:1;")
+        client.reconnects()
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await tx.commit()
+
+        _assert_dropped(caught.value)
+        assert [call for call, _ in client.calls] == ["query_raw"]
+
+    async def test_without_a_reconnect_the_transaction_runs_as_before(self) -> None:
+        client = _GuardedTxnClient()
+        tx = InteractiveTransaction(client, "TXN")
+
+        assert await tx.add("CREATE User:1;") == [{"id": "User:1"}]
+        await tx.commit()
+        await tx.cancel()
+
+        assert client.calls == [("query_raw", "TXN"), ("commit", "TXN"), ("cancel", "TXN")]
+
+    @pytest.mark.parametrize("operation", ["add", "run_read"])
+    async def test_a_statement_the_server_answered_after_a_reconnect_raises_the_drop_error(self, operation: str) -> None:
+        """A statement let through once the connection came back meets a server that no longer knows the
+        transaction: the same retryable error, chained to the server's answer, recorded as a failure."""
+        client = _GuardedTxnClient()
+        tx = InteractiveTransaction(client, "TXN")
+        client.server_error = _sdk.ServerError("Validation", "Transaction not found")
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            if operation == "add":
+                await tx.add("CREATE User:1;")
+            else:
+                await tx.run_read("SELECT * FROM User;")
+
+        _assert_dropped(caught.value)
+        assert caught.value.__cause__ is client.server_error
+        assert tx._first_failure() is caught.value
+
+    async def test_a_server_error_without_a_reconnect_is_the_statement_s_own(self) -> None:
+        client = _GuardedTxnClient()
+        tx = InteractiveTransaction(client, "TXN")
+        error = _sdk.ServerError("Validation", "not a reconnect")
+
+        async def refused(sql: str, vars: Any = None, session_id: Any = None, txn_id: Any = None) -> Any:
+            raise error
+
+        client.query = refused  # type: ignore[method-assign]
+        with pytest.raises(_sdk.ServerError) as caught:
+            await tx.run_read("SELECT * FROM User;")
+
+        assert caught.value is error
+
+    async def test_a_commit_caught_by_a_drop_keeps_its_connection_error_and_sends_no_cancel(self) -> None:
+        client = _GuardedTxnClient()
+        client.commit_error = _sdk.ConnectionUnavailableError("the connection dropped")
+        tx = InteractiveTransaction(client, "TXN")
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await tx.commit()
+        await tx.cancel()
+
+        assert caught.value.retryable is True
+        assert caught.value.__cause__ is client.commit_error
+        assert client.calls == [("commit", "TXN")]
+
+    async def test_a_commit_that_timed_out_is_still_cancelled(self) -> None:
+        client = _GuardedTxnClient()
+        client.commit_error = _sdk.TransportTimeoutError("deadline")
+        tx = InteractiveTransaction(client, "TXN")
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await tx.commit()
+        await tx.cancel()
+
+        assert caught.value.retryable is False
+        assert client.calls == [("commit", "TXN"), ("cancel", "TXN")]
+
+    async def test_a_statement_caught_by_a_drop_keeps_the_sdk_error_as_its_cause(self) -> None:
+        client = _GuardedTxnClient()
+        dropped = _sdk.ConnectionUnavailableError("the connection dropped")
+
+        async def cut(sql: str, params: Any = None, session_id: Any = None, txn_id: Any = None) -> Any:
+            raise dropped
+
+        client.query_raw = cut  # type: ignore[method-assign]
+        tx = InteractiveTransaction(client, "TXN")
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await tx.add("CREATE User:1;")
+
+        assert caught.value.__cause__ is dropped
+
+    async def test_a_client_without_a_guard_has_no_reconnect_to_follow(self) -> None:
+        client = _FakeTxnClient()
+        tx = InteractiveTransaction(client, "TXN")
+
+        await tx.add("CREATE User:1;")
+        await tx.commit()
+
+        assert [call for call, _ in client.calls] == ["query_raw", "commit"]
+
+
+class TestTransactionRegistrationUnit:
+    """An interactive transaction is registered on its client, with the task that opened it, while its block runs
+    (the drain of a replaced client waits for it)."""
+
+    @staticmethod
+    def _serve(monkeypatch: pytest.MonkeyPatch, client: _ProbedClient) -> None:
+        _connect()
+
+        async def _get_client(cls: Any, name: str | None = None) -> _ProbedClient:
+            return client
+
+        monkeypatch.setattr(SurrealDBConnectionManager, "get_client", classmethod(_get_client))
+
+    async def test_an_interactive_transaction_is_registered_while_its_block_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = _ProbedClient(supported=True)
+        self._serve(monkeypatch, client)
+
+        async with SurrealDBConnectionManager.transaction() as tx:
+            assert isinstance(tx, InteractiveTransaction)
+            assert _client.open_transactions(client) == 1
+            assert _client.open_transactions(client, excluding=asyncio.current_task()) == 0
+
+        assert _client.open_transactions(client) == 0
+
+    async def test_a_block_that_raises_unregisters_its_transaction(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = _ProbedClient(supported=True)
+        self._serve(monkeypatch, client)
+
+        with pytest.raises(RuntimeError, match="boom"):
+            async with SurrealDBConnectionManager.transaction():
+                assert _client.open_transactions(client) == 1
+                raise RuntimeError("boom")
+
+        assert _client.open_transactions(client) == 0
+
+    async def test_a_buffered_transaction_is_not_registered(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = _ProbedClient(supported=False)
+        self._serve(monkeypatch, client)
+
+        async with SurrealDBConnectionManager.transaction() as tx:
+            assert isinstance(tx, BufferedTransaction)
+            assert _client.open_transactions(client) == 0
+
+
+#: A fast SDK reconnect for the tests that cut the connection.
+_FAST = ReconnectPolicy(delay=0.05, max_delay=0.2)
+_TX_RECONNECT_TABLE = "tx_reconnect"
+
+
+class TxReconnect(BaseSurrealModel):
+    model_config = SurrealConfigDict(table_name=_TX_RECONNECT_TABLE)
+    id: str
+    n: int = 0
+
+
+class _Reconnects:
+    """Waits for a guarded client's reconnect, through the guard's internal observer hook."""
+
+    def __init__(self, client: Any) -> None:
+        self.reconnecting = asyncio.Event()
+        self.reconnected = asyncio.Event()
+        client._orm_guard.observers.append(self._on)
+
+    def _on(self, event: str) -> None:
+        if event == "reconnecting":
+            self.reconnecting.set()
+        elif event == "connected" and self.reconnecting.is_set():
+            self.reconnected.set()
+
+
+@contextlib.asynccontextmanager
+async def _proxied_server() -> AsyncIterator[tuple[CuttableProxy, Any]]:
+    """The default connection, as root, through a proxy, the SDK's reconnect on, :data:`_TX_RECONNECT_TABLE` defined:
+    the proxy and this loop's shared client. The table is removed afterwards, through a direct connection."""
+    async with CuttableProxy() as proxy:
+        SurrealDBConnectionManager.set_connection(
+            url=proxy.url(), user="root", password="root", namespace="ns", database="db", reconnect=_FAST
+        )
+        client = await SurrealDBConnectionManager.get_client()
+        try:
+            await _client.query(
+                client,
+                f"REMOVE TABLE IF EXISTS {_TX_RECONNECT_TABLE}; DEFINE TABLE {_TX_RECONNECT_TABLE} SCHEMALESS;",
+            )
+            yield proxy, client
+        finally:
+            await SurrealDBConnectionManager.unset_connection()
+            proxy.accept()
+            async with orm_client(_TX_RECONNECT_TABLE):
+                pass
+            await SurrealDBConnectionManager.unset_connection()
+
+
+def _sql_sent(proxy: CuttableProxy, start: int = 0) -> list[str]:
+    """The SurrealQL of every query the proxy carried, from its connection *start* on."""
+    return [
+        str(params[0])
+        for connection in proxy.log[start:]
+        for method, params in connection.requests
+        if method == "query" and isinstance(params, list) and params
+    ]
+
+
+def _methods_sent(proxy: CuttableProxy, start: int) -> list[str]:
+    return [method for connection in proxy.log[start:] for method in connection.methods()]
+
+
+async def _rows(client: Any) -> list[Any]:
+    return list(await _client.query(client, f"SELECT VALUE record::id(id) FROM {_TX_RECONNECT_TABLE};") or [])
+
+
+class TestTransactionReconnectE2E:
+    """AC-12: an interactive transaction (SurrealDB 3.x and 4.x over WebSocket) lost with its connection raises a
+    retryable error before anything more is sent, and nothing of it is written; a commit caught by the drop may have
+    run. A buffered transaction (SurrealDB 2.x) commits on the reconnected connection."""
+
+    async def test_a_statement_after_the_reconnect_raises_before_sending_and_nothing_is_written(self) -> None:
+        async with _proxied_server() as (proxy, client):
+            if not await _native_txn_supported():
+                pytest.skip("native interactive transactions require SurrealDB 3.x or 4.x")
+            watch = _Reconnects(client)
+            with pytest.raises(SurrealDbConnectionError) as caught:
+                async with SurrealDBConnectionManager.transaction() as tx:
+                    await TxReconnect(id="before", n=1).save(tx=tx)
+                    start = proxy.connections
+                    proxy.cut()
+                    await asyncio.wait_for(watch.reconnected.wait(), 10)
+                    await asyncio.wait_for(TxReconnect(id="after", n=2).save(tx=tx), 10)
+
+            _assert_dropped(caught.value)
+            assert not [sql for sql in _sql_sent(proxy, start) if "after" in sql]
+            assert not {"commit", "cancel"} & set(_methods_sent(proxy, start))
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert await _rows(client) == []
+
+    async def test_a_statement_made_while_the_connection_is_down_raises_at_once(self) -> None:
+        async with _proxied_server() as (proxy, client):
+            if not await _native_txn_supported():
+                pytest.skip("native interactive transactions require SurrealDB 3.x or 4.x")
+            watch = _Reconnects(client)
+            with pytest.raises(SurrealDbConnectionError) as at_exit:
+                async with SurrealDBConnectionManager.transaction() as tx:
+                    await TxReconnect(id="before", n=1).save(tx=tx)
+                    proxy.refuse()
+                    start = proxy.connections
+                    proxy.cut()
+                    await asyncio.wait_for(watch.reconnecting.wait(), 10)
+                    with pytest.raises(SurrealDbConnectionError) as caught:
+                        await asyncio.wait_for(tx.run_read(f"SELECT * FROM {_TX_RECONNECT_TABLE};"), 2)
+                    _assert_dropped(caught.value)
+                    proxy.accept()
+                    await asyncio.wait_for(watch.reconnected.wait(), 10)
+
+            # Caught in the block: leaving it commits nothing and raises the same error.
+            _assert_dropped(at_exit.value)
+            assert not {"commit", "cancel"} & set(_methods_sent(proxy, start))
+            assert await _rows(client) == []
+
+    async def test_a_block_that_caught_the_error_raises_it_again_at_its_exit(self) -> None:
+        async with _proxied_server() as (proxy, client):
+            if not await _native_txn_supported():
+                pytest.skip("native interactive transactions require SurrealDB 3.x or 4.x")
+            watch = _Reconnects(client)
+            with pytest.raises(SurrealDbConnectionError) as caught:
+                async with SurrealDBConnectionManager.transaction() as tx:
+                    await TxReconnect(id="before", n=1).save(tx=tx)
+                    start = proxy.connections
+                    proxy.cut()
+                    await asyncio.wait_for(watch.reconnected.wait(), 10)
+                    with pytest.raises(SurrealDbConnectionError):
+                        await TxReconnect(id="after", n=2).save(tx=tx)
+
+            _assert_dropped(caught.value)
+            assert not {"commit", "cancel"} & set(_methods_sent(proxy, start))
+            assert await _rows(client) == []
+
+    async def test_a_commit_caught_by_the_drop_may_have_run(self) -> None:
+        async with _proxied_server() as (proxy, client):
+            if not await _native_txn_supported():
+                pytest.skip("native interactive transactions require SurrealDB 3.x or 4.x")
+            watch = _Reconnects(client)
+            log = proxy.log[-1]
+            feed = log.feed
+
+            def cut_at_commit(data: bytes) -> None:
+                # The commit is cut once the client sent it, before the server receives it.
+                feed(data)
+                if "commit" in log.methods():
+                    proxy.cut()
+
+            with pytest.raises(SurrealDbConnectionError) as caught:
+                async with SurrealDBConnectionManager.transaction() as tx:
+                    await TxReconnect(id="before", n=1).save(tx=tx)
+                    start = proxy.connections
+                    log.feed = cut_at_commit  # type: ignore[method-assign]
+
+            assert caught.value.retryable is True and caught.value.may_have_run is True
+            await asyncio.wait_for(watch.reconnected.wait(), 10)
+            assert "cancel" not in _methods_sent(proxy, start)
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert await _rows(client) == []
+
+    async def test_a_buffered_transaction_commits_on_the_reconnected_connection(self) -> None:
+        async with _proxied_server() as (proxy, client):
+            if await _native_txn_supported():
+                pytest.skip("SurrealDB 2.x: transactions over WebSocket are buffered")
+            watch = _Reconnects(client)
+            async with SurrealDBConnectionManager.transaction() as tx:
+                assert isinstance(tx, BufferedTransaction)
+                await TxReconnect(id="before", n=1).save(tx=tx)
+                proxy.cut()
+                await asyncio.wait_for(watch.reconnected.wait(), 10)
+                await TxReconnect(id="after", n=2).save(tx=tx)
+
+            assert await SurrealDBConnectionManager.get_client() is client
+            assert sorted(await _rows(client)) == ["after", "before"]

@@ -58,24 +58,31 @@ While it is configured, `close_connection()` closes that client only, not the lo
 
 ### The clients the ORM builds
 
-Since v0.50.0 the clients are the official SDK 3.0's. The ORM builds a server client with the SDK's own reconnection,
-query streaming and token renewal off (`reconnect=False`, `streaming=False`, `renew_access=False`): it keeps its own
-reconnection and session replay, and spends a refresh token only when you ask. A WebSocket client gets no request
-timeout (`timeout=None`: a long migration or index build is not cut; a dead peer is still detected by the SDK's
-pings); an HTTP request keeps a 30-second deadline. The SDK's version check stays on: a server outside SurrealDB
-2.0.0 to 5.0.0 (excluded) raises `SurrealDbConnectionError` at connect time, naming its version.
+Since v0.50.0 the clients are the official SDK 3.0's. Since v0.51.0 a client the ORM shares (the per-loop client of
+`get_client()`) is built with the connection's resilience settings ([section 42](#42-connection-resilience-reconnect-token-renewal-status-and-events)):
+the SDK reconnects a WebSocket with the connection's `ReconnectPolicy` (or not, with `reconnect=False`), and signs the
+configured user in itself from the credentials the ORM gives the client, renewing it before its token expires
+(`renew_access=True`). The ORM never signs that user in by hand, and no shared client holds a refresh token: a manager
+`signin()` or `signup()` runs on a short-lived connection of its own, then the shared client takes the access token
+only ([authentication](/authentication#who-holds-the-refresh-token)). Short-lived clients (`ephemeral_client()`,
+model-level sign-ins) are built as in v0.50.0: no reconnect, no renewal. Query streaming stays off. A WebSocket client
+gets no request timeout (`timeout=None`: a long migration or index build is not cut; a dead peer is still detected by
+the SDK's pings); an HTTP request keeps a 30-second deadline. The SDK's version check stays on: a server outside
+SurrealDB 2.0.0 to 5.0.0 (excluded) raises `SurrealDbConnectionError` at connect time, naming its version.
 
 `get_client()` returns that SDK 3.0 client, for what the ORM does not cover. Its methods are the SDK's: `query()`
 returns one result per statement, `update(record).merge(…)` replaces `merge()`, and a plain `str` target is a table
 name ([migration note](/migrating-to-0.50#the-client-of-getclient)). A client the ORM gave up refuses every request
-instead of reconnecting anonymously: after its WebSocket connection dropped, a kept client — an
-`InteractiveTransaction` begun before, a `LiveStream` — raises a retryable `SurrealDbConnectionError` (retry the call;
-the ORM opens a new client); after `close_connection()`, a new registration or `remove_connection()` it raises a
-non-retryable one (get a new client with `get_client()`).
+instead of reconnecting anonymously: after the SDK gave up reconnecting it (or, with `reconnect=False`, after its
+WebSocket connection dropped), a kept client — an `InteractiveTransaction` begun before, a `LiveStream` — raises a
+retryable `SurrealDbConnectionError` (retry the call; the ORM opens a new client); after `close_connection()`,
+`reconnect()`, `invalidate()`, a new registration or `remove_connection()` it raises a non-retryable one (get a new
+client with `get_client()`).
 
-An HTTP answer is the server's answer: a status other than 408, 429, 502, 503 and 504 (a revoked token's 401, for
-example) is not a lost connection, so `reconnect()` over HTTP raises `SurrealDbAuthenticationError` for it; those five
-statuses are retryable connection failures.
+An HTTP answer is the server's answer: a status other than 408, 429, 502, 503 and 504 is not a lost connection, so
+`reconnect()` over HTTP raises `SurrealDbAuthenticationError` for it; those five statuses are retryable connection
+failures. Since v0.51.0 a 401 is made once more after a fresh sign-in or a renewal of the stored session, when the
+connection renews access ([section 42](#token-renewal)).
 
 ## 30. Multiple databases (`add_connection()`, `using()`)
 
@@ -344,3 +351,227 @@ views = await PageView.objects().count()                # 2
   `inspect.signature()` does not show it, so FastAPI's `Depends(SurrealDBConnectionManager.get_client)` adds no
   `?name=` query parameter: a request never chooses the connection (full ORM: `name` is visible and becomes a query
   parameter).
+
+## 42. Connection resilience (reconnect, token renewal, status and events)
+
+Since v0.51.0 a connection rides out a dropped WebSocket and keeps its tokens valid on its own. With the defaults
+nothing is needed:
+
+```python
+from surreal_orm_lite import ReconnectPolicy, SurrealDBConnectionManager
+
+SurrealDBConnectionManager.set_connection(
+    "ws://localhost:8000/rpc", "root", "root", "ns", "db",
+    reconnect=True,        # the default: the SDK's reconnect policy (ReconnectPolicy())
+    renew_access=True,     # the default: tokens renewed before they expire, or when the server refuses them
+)
+```
+
+`add_connection()` takes the same two keyword arguments, and `get_config()` returns them on its `ConnectionConfig`
+(`reconnect`, `renew_access`, appended after the five v0.29.0 fields).
+
+### What a drop does
+
+When the socket of a WebSocket connection drops, the SDK reconnects it with the connection's policy:
+
+- **Requests made during the outage wait**, then run once the connection is back: no error at all. `get_client()`
+  keeps returning the **same** client, and a client you kept keeps working.
+- **A request in flight at the drop** raises `SurrealDbConnectionError` with `retryable=True` and **`may_have_run=True`**:
+  the server may have run it before the socket went. A `commit()` in flight is `retryable=True` and `may_have_run=True`
+  too. The ORM never sends such a request again; a retry loop decides, and reads `may_have_run` before running a write
+  again.
+- **When the SDK gives up** (the policy's attempts used), the requests that waited raise a retryable
+  `SurrealDbConnectionError` with `may_have_run=False` (nothing was sent), and the next call opens a new client.
+- **An interactive transaction** (SurrealDB 3.x and 4.x) does not survive a drop: the server rolled it back. Its next
+  statement, or its commit, raises a retryable `SurrealDbConnectionError` with `may_have_run=False` before anything is
+  sent, and leaving the block sends nothing more. On 2.x a transaction is buffered and sent at commit, so it simply
+  commits after the reconnect.
+- **Live streams** resubscribe on the same client once it is back ([realtime](/realtime#surviving-a-dropped-connection)).
+
+```python
+import asyncio
+
+from surreal_orm_lite import SurrealDbConnectionError
+
+async def save_with_retry(order, attempts=3):
+    for attempt in range(attempts):
+        try:
+            return await order.save()
+        except SurrealDbConnectionError as error:
+            if not error.retryable or error.may_have_run or attempt == attempts - 1:
+                raise                          # may have run: check before writing again
+            await asyncio.sleep(0.5 * 2**attempt)
+```
+
+`ReconnectPolicy` names the SDK's options:
+
+| Field        | Default | Meaning                                               |
+| ------------ | ------- | ----------------------------------------------------- |
+| `attempts`   | `5`     | reconnect attempts before giving up; `None`: no limit |
+| `delay`      | `1.0`   | seconds before the first attempt                      |
+| `max_delay`  | `60.0`  | the longest wait between two attempts                 |
+| `multiplier` | `2.0`   | how the wait grows from one attempt to the next       |
+| `jitter`     | `0.1`   | a random share (0 to 1) added to each wait            |
+
+A bad value raises `TypeError` or `ValueError` when the policy is built. With `ReconnectPolicy(attempts=None)` the
+requests made during an outage wait until the server is back: bound them with `asyncio.timeout()` where that matters.
+The policy applies to WebSocket URLs only: HTTP has no socket to reconnect, and the embedded engine never drops.
+
+### Identity across a reconnect
+
+**A request never runs under another identity than the one the ORM put on the client.** After a reconnect, the ORM
+confirms that identity with the server before any request runs (one round trip per reconnect, not per request):
+
+- the stored session (`signin(..., store=True)`, `authenticate()`) comes back on the same client. If the server refuses
+  its access token, the ORM renews it with the stored refresh token (below); when it cannot, the session is
+  forgotten and the requests that waited raise `SurrealDbAuthenticationError` (the v0.21.0 rule for a refused session);
+  the next call runs as the configured user on a new client;
+- a `store=False` identity comes back on the same client while its token is valid. When it cannot, the loop enters the
+  lost-identity state of v0.28.0: every call raises `SurrealDbAuthenticationError` until you sign in again, call
+  `invalidate()` or `reconnect()`;
+- a client whose identity or settings are no longer the connection's (another `signin(store=True)`,
+  `clear_session()` or `invalidate()`, on any event loop; a setter used without `reconnect=True`) is replaced: the
+  requests that waited raise a retryable `SurrealDbConnectionError`, and the next call runs on a new client with the
+  connection's current identity and settings.
+
+#### Raw identity calls on a `get_client()` client
+
+Identity changes made directly on the SDK client — `client.signin()`, `client.authenticate()`, the `token` setter —
+are not seen by the ORM ([realtime](/realtime#surviving-a-dropped-connection)). Since v0.51.0 they also **do not
+survive a reconnect**: the ORM puts back what it put on the client. A stored session is put back on the same client; a
+`store=False` identity is lost (the lost-identity state above); a client at the configured identity is replaced, and
+the requests that waited raise a retryable `SurrealDbConnectionError`. To change the connection's identity, use the
+manager's `signin()`, `signup()` and `authenticate()`.
+
+### Token renewal
+
+With `renew_access=True` (the default):
+
+- **The configured user** (`set_connection()`'s user) is signed in and renewed by the SDK before its token expires, on
+  WebSocket and HTTP, including after `invalidate()`. An HTTP connection no longer fails once the server's token
+  duration has passed.
+- **The stored session** (SurrealDB 3.x and 4.x, an access method `WITH REFRESH`): when the server refuses its access
+  token — after a reconnect, or over HTTP — the ORM spends the stored refresh token once, stores the new pair,
+  announces it to the `"auth"` listeners and runs the request under the same user. Persist the pair from the
+  `"auth"` event if you keep it outside the process: refresh tokens rotate.
+- **An HTTP request refused with 401** is made once more: on a new client signed in afresh for the configured user
+  (every request refused on the old client shares that one new client; the old one is closed once idle), or once the
+  stored session is renewed. A 401 means the server ran nothing, so the request never runs twice. A second 401, or a
+  stored session with no refresh token left, raises `SurrealDbConnectionError` (`retryable=False`, `may_have_run=False`)
+  as in v0.50.x, and the session is kept.
+
+With `renew_access=False` none of that happens, as in v0.50.x: the SDK never renews the configured user (an HTTP
+connection fails after the token duration), the ORM never spends the stored refresh token on its own, and a 401 is
+raised. A reconnect still signs the configured user in afresh: that is a reconnect, not a renewal.
+
+The ORM is the only owner of the stored refresh token: no shared client holds it, and a manager `signin()` or
+`signup()` exchanges the credentials on a short-lived connection of its own ([authentication](/authentication#who-holds-the-refresh-token)).
+
+### Renewing and revoking by hand
+
+```python
+tokens = await SurrealDBConnectionManager.refresh_tokens()   # the stored pair, renewed now
+await SurrealDBConnectionManager.revoke_tokens()             # no renewal from now on; the session stays
+```
+
+`refresh_tokens()` renews the stored session with its refresh token, stores the new pair, returns it and announces it
+(`"auth"`); this loop's client takes the new access token. Concurrent calls, on any event loops, spend the token once
+and all get the same pair. `revoke_tokens()` waits for a renewal in progress, revokes the refresh token on the server
+and forgets it (`"auth"` with `refresh=None`); the access token keeps working until it expires. Both raise
+`SurrealDbAuthenticationError` before sending anything when no refresh token is stored, on SurrealDB 2.x and on an
+embedded URL ([authentication](/authentication#refresh-tokens-and-several-event-loops)).
+
+### Status and events
+
+```python
+SurrealDBConnectionManager.get_status()   # "connected", "connecting", "reconnecting" or "disconnected"
+
+def announce(*args):
+    print("connection event", args)
+
+stop = SurrealDBConnectionManager.on("reconnecting", announce)
+SurrealDBConnectionManager.on("auth", lambda tokens: persist(tokens))   # AuthTokens | None
+stop()                                                                    # unregister (idempotent)
+```
+
+`get_status()` answers for this event loop's client of the current connection and never opens one:
+`"disconnected"` without a client, the WebSocket client's status, `"connected"` for an HTTP client or an open embedded
+engine. `on(event, callback)` registers on the current connection (the `using()` block's, else the default) for every
+client it shares, on every event loop, now and later; it returns a function that unregisters it.
+
+| Event            | Arguments               | When                                                                 |
+| ---------------- | ----------------------- | -------------------------------------------------------------------- |
+| `"connecting"`   | none                    | a WebSocket connection opens                                         |
+| `"connected"`    | the server version      | opened or reconnected (may come more than once per connection)       |
+| `"reconnecting"` | none                    | the socket dropped and the SDK reconnects                            |
+| `"disconnected"` | none                    | closed by the server or the network, or the SDK gave up              |
+| `"error"`        | a `SurrealORMError`     | a failed reconnect attempt or renewal; the SDK's error as its cause  |
+| `"auth"`         | `AuthTokens`, or `None` | the stored session changed (sign-in, renewal, revocation, forgotten) |
+
+A callback runs where the change was noticed; an `async def` callback is scheduled as a task on that event loop; an
+exception it raises is logged and ignored. Only the connection's shared clients emit: never a short-lived connection
+(`ephemeral_client()`, a model-level sign-in, the manager's sign-in exchange), never a client the ORM closed or gave
+up (`close_connection()`, `reconnect()` and `invalidate()` close the previous client without a `"disconnected"`).
+`"auth"` is the ORM's own event, for the stored session only: never for the configured user. On an embedded URL `on()`
+registers but nothing fires.
+
+### `reconnect()` without a gap
+
+`reconnect()` opens a new client (signed in, the stored session put on it), publishes it at once, then closes the
+previous one once the ORM requests in progress on it and the interactive transactions other tasks opened on it have
+ended, or after `SurrealDBConnectionManager._reconnect_drain_timeout` seconds (30): what still runs then is cut
+(`may_have_run=True`). It returns after that close. If the new client cannot be opened, it raises
+`SurrealDbConnectionError` and the previous client stays in use. Live streams end and a lost-identity state ends, as
+before. Requests made directly on a `get_client()` client are not waited for. A transaction of the calling task is not
+waited for either: to bound the call from inside one, use `async with asyncio.timeout(...)`, since on Python 3.11
+`asyncio.wait_for()` runs it in a task of its own, which then waits for the transaction. `validate_connection()` and the
+setters' `reconnect=True` close the previous client at once, as in v0.50.x.
+
+### `reconnect=False`
+
+The v0.50.x behaviour: the SDK does not reconnect, and a dropped client is replaced by the ORM at the next call (the
+stored session replayed, live streams resubscribed on the new client, a `store=False` identity lost). A request caught
+by a WebSocket drop is refused before anything is sent, with a retryable error. `renew_access` is independent of it.
+
+### Limitations
+
+- **SurrealDB 2.x and raw `let()`**: a `get_client()` client on which the application set variables with the SDK's
+  `let()` cannot reconnect on 2.x (the server refuses them before the session is signed in again); the SDK gives up
+  and the next call opens a new client. The ORM never calls `let()`; pass variables to `query()` instead.
+- **Stored-session renewal** needs refresh tokens (SurrealDB 3.x and 4.x). On 2.x a stored session the server refuses
+  is forgotten, as in v0.50.x.
+- **Events and status** are WebSocket ones; an HTTP client reports `"connected"` and emits only `"auth"`.
+
+### Live queries while the default connection is HTTP
+
+Live queries need a WebSocket. Keep HTTP for the default connection and give the models you stream a WebSocket
+connection of their own:
+
+```python
+SurrealDBConnectionManager.set_connection("http://localhost:8000", "root", "root", "ns", "db")
+SurrealDBConnectionManager.add_connection(
+    "live", url="ws://localhost:8000/rpc", user="root", password="root", namespace="ns", database="db",
+)
+
+class Order(BaseSurrealModel):
+    model_config = SurrealConfigDict(connection="live")   # or: async with SurrealDBConnectionManager.using("live")
+    ...
+
+async with Order.objects().live() as stream:   # rides out a drop of the "live" connection
+    async for event in stream:
+        ...
+```
+
+### Coming from the full SurrealDB-ORM
+
+- Same: reconnecting by default, an HTTP request refused with 401 made once more after a fresh sign-in,
+  `refresh_access_token()`, `AuthResult` unpacking as `(user, token)`, `_reconnect_drain_timeout` (30 s), `reconnect()`
+  returning after the previous client closed.
+- Lite only (the official SDK's own reconnect and renewal): `ReconnectPolicy` with `reconnect=` and `renew_access=`,
+  `on()`, `get_status()`, `refresh_tokens()`, `revoke_tokens()`, `SurrealDbConnectionError.may_have_run`,
+  `SurrealDbAuthenticationError.tokens`.
+- `reconnect()` ends the live streams of the connection (v0.21.0); the full ORM keeps them.
+- Raw identity calls on a `get_client()` client do not survive a reconnect (see above); the full ORM's own SDK replays
+  whatever token it holds.
+- `refresh_access_token()` raises `SurrealDbAuthenticationError` (a `SurrealDbError` subclass), as `refresh()` does;
+  the full ORM raises `SurrealDbError("Token refresh failed")` or `DoesNotExist`.

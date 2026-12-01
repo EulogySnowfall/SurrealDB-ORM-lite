@@ -13,6 +13,7 @@ round-trip, and a ``date`` is stored as a ``datetime`` (never SurrealDB 4.x's ``
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
@@ -28,6 +29,7 @@ from surreal_orm_lite import (
     Count,
     Duration,
     Range,
+    ReconnectPolicy,
     SurrealConfigDict,
     SurrealDBConnectionManager,
     _client,
@@ -57,13 +59,14 @@ class _OpenedClient:
     def __init__(self, *, connect_error: BaseException | None = None) -> None:
         self.connect_error = connect_error
         self.closed = False
+        self.signins: list[Any] = []
 
     async def connect(self, url: str | None = None) -> None:
         if self.connect_error is not None:
             raise self.connect_error
 
     async def signin(self, variables: Any) -> None:
-        pass
+        self.signins.append(variables)
 
     async def use(self, namespace: str, database: str) -> None:
         pass
@@ -84,6 +87,7 @@ def _spy_constructor(monkeypatch: pytest.MonkeyPatch, client: _OpenedClient | No
     return calls
 
 
+#: The exact v0.50.0 constructor options of a server client, kept with ``reconnect=False, renew_access=False``.
 _SERVER_OPTIONS = {"reconnect": False, "streaming": False, "renew_access": False}
 
 
@@ -94,11 +98,16 @@ class TestClientOptionsUnit:
         self, monkeypatch: pytest.MonkeyPatch, url: str
     ) -> None:
         calls = _spy_constructor(monkeypatch)
-        SurrealDBConnectionManager.set_connection(url=url, user="root", password="root", namespace="ns", database="db")
+        SurrealDBConnectionManager.set_connection(
+            url=url, user="root", password="root", namespace="ns", database="db", reconnect=False, renew_access=False
+        )
 
         await SurrealDBConnectionManager._open_client(signin_as_configured=True)
 
-        assert calls == [(url, {**_SERVER_OPTIONS, "timeout": None})]
+        [(built, options)] = calls
+        assert built == url
+        assert callable(options.pop("auth")), "v0.51.0: the configured user is signed in by the SDK"
+        assert options == {**_SERVER_OPTIONS, "timeout": None}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("url", ["http://db.invalid:8000", "https://db.invalid"])
@@ -108,16 +117,94 @@ class TestClientOptionsUnit:
         """M32, measured with SDK 2.0.0 on 2.7.0 and 3.3.5: ``SLEEP 35s`` over HTTP raised ``TimeoutError`` after 30 s
         (its HTTP client sends every request with ``aiohttp.ClientTimeout(total=30)``). The ORM keeps that deadline."""
         calls = _spy_constructor(monkeypatch)
-        SurrealDBConnectionManager.set_connection(url=url, user="root", password="root", namespace="ns", database="db")
+        SurrealDBConnectionManager.set_connection(
+            url=url, user="root", password="root", namespace="ns", database="db", reconnect=False, renew_access=False
+        )
 
         await SurrealDBConnectionManager._open_client(signin_as_configured=True)
 
-        assert calls == [(url, {**_SERVER_OPTIONS, "timeout": 30.0})]
+        [(built, options)] = calls
+        assert built == url
+        assert callable(options.pop("auth")), "v0.51.0: the configured user is signed in by the SDK"
+        assert options == {**_SERVER_OPTIONS, "timeout": 30.0}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "timeout"),
+        [("ws://db.invalid:8000/rpc", None), ("wss://db.invalid/rpc", None), ("http://db.invalid:8000", 30.0)],
+    )
+    async def test_by_default_a_shared_client_is_signed_in_and_renewed_by_the_sdk(
+        self, monkeypatch: pytest.MonkeyPatch, url: str, timeout: float | None
+    ) -> None:
+        """v0.51.0 (I2): the configured user signs in through ``auth=`` and its token is renewed; a WebSocket client
+        reconnects through the SDK with the default policy (an HTTP client holds no socket)."""
+        calls = _spy_constructor(monkeypatch)
+        SurrealDBConnectionManager.set_connection(url=url, user="root", password="root", namespace="ns", database="db")
+
+        opened = await SurrealDBConnectionManager._open_client(signin_as_configured=True)
+
+        [(built, options)] = calls
+        assert built == url
+        assert callable(options.pop("auth"))
+        reconnect = ReconnectPolicy().to_sdk() if url.startswith("ws") else False
+        assert options == {"reconnect": reconnect, "streaming": False, "renew_access": True, "timeout": timeout}
+        assert isinstance(opened, _OpenedClient) and opened.signins == [], "the ORM never signs it in by hand"
+        assert "_orm_guard" not in vars(opened), "a client that is not the SDK's carries no guard"
+
+    @pytest.mark.asyncio
+    async def test_a_websocket_client_reconnects_with_the_connections_policy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = _spy_constructor(monkeypatch)
+        policy = ReconnectPolicy(attempts=None, delay=0.5, max_delay=3.0)
+        SurrealDBConnectionManager.set_connection(
+            url="ws://db.invalid:8000/rpc", user="root", password="root", namespace="ns", database="db", reconnect=policy
+        )
+
+        await SurrealDBConnectionManager._open_client(signin_as_configured=True)
+
+        assert calls[0][1]["reconnect"] == policy.to_sdk()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("url", "timeout"), [("ws://db.invalid:8000/rpc", None), ("https://db.invalid", 30.0)])
+    async def test_an_anonymous_client_keeps_the_v050_options(
+        self, monkeypatch: pytest.MonkeyPatch, url: str, timeout: float | None
+    ) -> None:
+        """``ephemeral_client()``, the sign-in exchange and the renewal of the stored session open these: no
+        credentials, no renewal, with the connection's default settings too."""
+        calls = _spy_constructor(monkeypatch)
+        SurrealDBConnectionManager.set_connection(url=url, user="root", password="root", namespace="ns", database="db")
+
+        await SurrealDBConnectionManager._open_client(signin_as_configured=False)
+
+        assert calls == [(url, {**_SERVER_OPTIONS, "timeout": timeout})]
+
+    @pytest.mark.asyncio
+    async def test_the_configured_credentials_are_given_by_a_function_whose_repr_holds_no_password(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        password = "pw-5d1c0e7a-not-in-any-repr"
+        calls = _spy_constructor(monkeypatch)
+        SurrealDBConnectionManager.set_connection(
+            url="ws://db.invalid:8000/rpc", user="root", password=password, namespace="ns", database="db"
+        )
+
+        await SurrealDBConnectionManager._open_client(signin_as_configured=True)
+
+        provider = calls[0][1]["auth"]
+        assert inspect.iscoroutinefunction(provider)
+        assert await provider() == {"username": "root", "password": password}
+        assert await provider() is not await provider(), "each sign-in gets its own copy"
+        assert password not in repr(provider)
+        real = connection_manager_module._new_sdk_client(
+            "ws://db.invalid:8000/rpc", embedded=False, auth=provider, renew_access=True
+        )
+        assert password not in repr(real)
 
     @pytest.mark.asyncio
     async def test_the_embedded_engine_is_built_from_its_url_alone(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls = _spy_constructor(monkeypatch)
-        SurrealDBConnectionManager.set_connection(url="mem://", namespace="ns", database="db")
+        SurrealDBConnectionManager.set_connection(
+            url="mem://", namespace="ns", database="db", reconnect=False, renew_access=False
+        )
 
         await SurrealDBConnectionManager._open_client(signin_as_configured=True)
 
@@ -205,7 +292,9 @@ class TestSdkErrorsUnit:
 
         assert caught.value.__cause__ is error
         assert str(caught.value) == str(error)
-        assert caught.value.retryable is retryable  # type: ignore[attr-defined]
+        assert caught.value.retryable is retryable
+        # Nothing let this request through to a transport.
+        assert caught.value.may_have_run is False
 
     @pytest.mark.asyncio
     async def test_a_server_error_passes_through_unchanged(self) -> None:

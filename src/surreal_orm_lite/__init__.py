@@ -1,4 +1,4 @@
-__version__ = "0.50.16"
+__version__ = "0.51.0"
 
 from ._sdk import BoundExcluded, BoundIncluded
 from .aggregations import Aggregation, Avg, Count, Max, Min, Sum
@@ -75,6 +75,7 @@ from .model_auth import AuthenticatedUserMixin, AuthResult
 from .model_base import BaseSurrealModel, SurrealConfigDict, get_registered_models
 from .q import Q
 from .query_set import QuerySet
+from .resilience import ConnectionEvent, ConnectionStatus, ReconnectPolicy
 from .schema import Event, function_ddl
 from .search import Analyzer, Index, SearchHighlight, SearchOffsets, SearchScore
 from .signals import (
@@ -106,6 +107,9 @@ __all__ = [
     # Connection
     "SurrealDBConnectionManager",
     "ConnectionConfig",
+    "ReconnectPolicy",
+    "ConnectionStatus",
+    "ConnectionEvent",
     "Transaction",
     "BufferedTransaction",
     "InteractiveTransaction",
