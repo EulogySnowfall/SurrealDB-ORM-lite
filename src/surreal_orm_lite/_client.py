@@ -614,6 +614,21 @@ def is_retired(client: Any) -> bool:
     return getattr(connect, "_orm_refusal", None) is not None
 
 
+def refusal(client: Any) -> SurrealDbConnectionError | None:
+    """The error the next request on *client* raises once it was retired (:func:`refuse`), else ``None``.
+
+    For a request that was already in flight when the client was retired and that the server still answered: its
+    caller can tell that the connection the answer belongs to is gone (v0.51.0).
+    """
+    connect = getattr(client, "__dict__", {}).get("connect")
+    reason = getattr(connect, "_orm_refusal", None)
+    if reason is None:
+        return None
+    error = SurrealDbConnectionError(reason)
+    error.retryable = _refusal_is_retryable(client)
+    return error
+
+
 def _refusal_is_retryable(client: Any) -> bool:
     """Whether the refusal installed on *client* is a drop's (retryable)."""
     connect = getattr(client, "__dict__", {}).get("connect")

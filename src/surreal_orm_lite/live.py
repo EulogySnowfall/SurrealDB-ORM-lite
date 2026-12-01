@@ -741,7 +741,12 @@ class LiveStream:
         return SurrealDBConnectionManager._manager_for()
 
     async def start(self) -> LiveStream:
-        """Open the subscription. Calling it on a running stream is a no-op."""
+        """Open the subscription. Calling it on a running stream is a no-op.
+
+        :raises SurrealDbConnectionError: the connection was closed or lost before the server answered the
+            ``LIVE SELECT`` — or, the answer landing as it closed, before the stream could read it (v0.51.0): no
+            subscription is left to read or kill.
+        """
         if self._live_id is not None:
             return self
         # Resolved once, before anything is opened; the stream keeps it until it stops (v0.29.0).
@@ -756,7 +761,15 @@ class LiveStream:
         self._manager = manager
         self._client = await manager.get_client()
         self._identity = manager._identity_of(self._client)
-        self._live_id = await self._starter(self._client)
+        live_id = await self._starter(self._client)
+        refused = _client.refusal(self._client)
+        if refused is not None:
+            # The client was retired while the LIVE SELECT was answered (close_connection(), reconnect(), a drop): the
+            # subscription died with its socket, and the teardown already released this connection's readers, so a
+            # reader registered now would wait forever. Fail the start as a request sent a moment later would.
+            mark_killed(live_id)
+            raise refused
+        self._live_id = live_id
         on_lost = self._schedule_resubscribe if self._auto_resubscribe else None
         # The connection owns the reader: its teardown, and only its teardown, releases it.
         owner = manager._connection_name or "default"
