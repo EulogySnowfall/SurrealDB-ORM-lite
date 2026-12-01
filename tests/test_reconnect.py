@@ -1168,7 +1168,7 @@ class TestIdentityStampOnOpenUnit:
         closed: list[bool] = []
         self._fake_open(monkeypatch, closed)
 
-        async def _slow_replay(cls: Any, client: Any) -> None:
+        async def _slow_replay(cls: Any, client: Any, **_options: Any) -> None:
             await asyncio.sleep(10)
 
         monkeypatch.setattr(SurrealDBConnectionManager, "_replay_session", classmethod(_slow_replay))
@@ -1186,7 +1186,7 @@ class TestIdentityStampOnOpenUnit:
         closed: list[bool] = []
         self._fake_open(monkeypatch, closed)
 
-        async def _replay_while_someone_signs_in(cls: Any, client: Any) -> None:
+        async def _replay_while_someone_signs_in(cls: Any, client: Any, **_options: Any) -> None:
             await SurrealDBConnectionManager.set_user("mallory")  # e.g. a reconfigure meanwhile
 
         monkeypatch.setattr(SurrealDBConnectionManager, "_replay_session", classmethod(_replay_while_someone_signs_in))

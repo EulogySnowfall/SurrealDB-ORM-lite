@@ -4778,6 +4778,108 @@ class TestStoredRenewalAtReconnectUnit:
         assert _client.is_retired(client) and _cached() is None
 
 
+class _NewClient:
+    """A freshly opened client the stored session is replayed on: records the tokens it is given, refuses those in
+    ``refused`` (as the server refuses an expired token) and fails the connection on those in ``unreachable``. Like
+    the SDK's HTTP client, it carries a token before the server answers."""
+
+    def __init__(self, *, refused: tuple[str, ...] = (_A,), unreachable: tuple[str, ...] = ()) -> None:
+        self.token: str | None = None
+        self.given: list[str] = []
+        self.refused = refused
+        self.unreachable = unreachable
+
+    async def authenticate(self, token: str) -> None:
+        self.given.append(token)
+        self.token = token
+        if token in self.unreachable:
+            raise ConnectionResetError("the connection is gone")
+        if token in self.refused:
+            raise _sdk.ServerError("NotAllowed", "The token has expired")
+
+
+@pytest.mark.usefixtures("no_session")
+class TestReplayRenewalUnit:
+    """§5.6 "After reconnect() or on another loop": a new client of a server URL renews a refused stored session with
+    :meth:`_renew_on_client` and carries the renewed one; every other outcome takes back the token it put on it."""
+
+    async def test_a_renewed_session_is_carried_by_the_new_client(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = _NewClient()
+
+        await SurrealDBConnectionManager._replay_session(client, renew=True)
+
+        assert [_pair(tokens) for tokens in refresher.calls] == [_pair(_A_PAIR)]
+        assert client.given == [_A, _A_RENEWED] and client.token == _A_RENEWED
+        assert _stored() == _A_NEW
+
+    async def test_without_renew_the_refused_session_is_forgotten_without_an_exchange(self, fake_refresher: Any) -> None:
+        refresher = fake_refresher(_FakeRefresher(AssertionError("no exchange")))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = _NewClient()
+
+        with pytest.raises(SurrealDbAuthenticationError, match="restoring the session"):
+            await SurrealDBConnectionManager._replay_session(client)
+
+        assert refresher.calls == [] and client.token is None
+        assert _stored() is None
+
+    async def test_another_identity_stored_as_the_renewal_returns_is_not_carried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked = _renewal_storing_bob(monkeypatch)
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = _NewClient()
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await SurrealDBConnectionManager._replay_session(client, renew=True)
+
+        assert str(caught.value) == "The connection dropped while restoring the session."
+        assert caught.value.retryable is True, "the next call replays the session stored then"
+        assert asked == [_A_PAIR]
+        assert client.given == [_A] and client.token is None, "Alice's renewed token is never put on the client"
+        assert _stored() == _B_PAIR
+
+    async def test_a_connection_failure_putting_the_renewed_token_keeps_the_renewed_session(self, fake_refresher: Any) -> None:
+        fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        client = _NewClient(unreachable=(_A_RENEWED,))
+
+        with pytest.raises(SurrealDbConnectionError) as caught:
+            await SurrealDBConnectionManager._replay_session(client, renew=True)
+
+        assert caught.value.retryable is True
+        assert client.given == [_A, _A_RENEWED] and client.token is None
+        assert _stored() == _A_NEW
+
+    async def test_a_refused_renewed_token_forgets_the_session_it_stored(self, fake_refresher: Any) -> None:
+        fake_refresher(_FakeRefresher(_sdk.Tokens(_A_NEW.access, _A_NEW.refresh)))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        events = _auth_events()
+        client = _NewClient(refused=(_A, _A_RENEWED))
+
+        with pytest.raises(SurrealDbAuthenticationError, match="restoring the session") as caught:
+            await SurrealDBConnectionManager._replay_session(client, renew=True)
+
+        assert isinstance(caught.value.__cause__, _sdk.ServerError)
+        assert client.token is None
+        assert _stored() is None
+        assert events == [_A_NEW, None]
+
+    async def test_a_refused_renewal_forgets_the_session_by_its_access_token(self, fake_refresher: Any) -> None:
+        fake_refresher(_FakeRefresher(_sdk.ServerError("NotAllowed", "There was a problem with authentication")))
+        SurrealDBConnectionManager._set_stored(_A_PAIR)
+        events = _auth_events()
+        client = _NewClient()
+
+        with pytest.raises(SurrealDbAuthenticationError, match="restoring the session") as caught:
+            await SurrealDBConnectionManager._replay_session(client, renew=True)
+
+        assert isinstance(caught.value.__cause__, SurrealDbAuthenticationError)
+        assert client.given == [_A] and client.token is None
+        assert _stored() is None, "the refresh token was dropped first: forgotten by the refused access token"
+        assert events == [AuthTokens(_A, None), None]
+
+
 # ==================== HTTP 401: one replay (E2E) ====================
 
 
@@ -5063,6 +5165,211 @@ class TestStoredRenewalExpiryE2E:
                 assert fresh is not client
                 assert await _client.query(fresh, "RETURN [$auth.id, $token.ID];") == [None, "root"]
                 assert first.refresh is not None
+        finally:
+            await _drop_renew_access()
+
+
+async def _who_on_another_loop() -> Any:
+    """``$auth.id`` and the access method of the default connection's client on a new event loop (a thread of its
+    own): what a client opened there runs as, or the exception its opening raised."""
+
+    async def main() -> Any:
+        client = await SurrealDBConnectionManager.get_client()
+        try:
+            return await _client.query(client, _WHO)
+        finally:
+            await client.close()
+
+    def run() -> Any:
+        try:
+            return asyncio.run(main())
+        except BaseException as exc:  # handed to the test's assertion
+            return exc
+
+    return await asyncio.to_thread(run)
+
+
+@pytest.mark.usefixtures("no_session", "fast_streams")
+class TestStoredRenewalOnNewClientE2E:
+    """§5.6 "After reconnect() or on another loop": every new client of a server URL (``reconnect()``, the client after
+    a ``reconnect=False`` drop, another event loop's first client) puts the stored session back; when the server
+    refuses its expired access token, the ORM renews it once with the stored refresh token (``renew_access``) and the
+    client runs as the same user. Without a renewal, the session is forgotten, as in v0.50.0."""
+
+    @pytest.mark.parametrize("scheme", ["ws", "http"])
+    async def test_reconnect_renews_the_expired_session(self, monkeypatch: pytest.MonkeyPatch, scheme: str) -> None:
+        try:
+            async with _exchange_server(scheme) as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                record, _access = await _client.query(client, _WHO)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                fresh = await SurrealDBConnectionManager.reconnect()
+
+                renewed = _stored()
+                # Read before any request: a 1 s token may expire again (an HTTP request would then renew it).
+                assert spent == [first.refresh], "the refresh token is spent exactly once"
+                assert events == [renewed]
+                assert renewed is not None and renewed.access != first.access and renewed.refresh != first.refresh
+                assert SurrealDBConnectionManager.get_session_token() == renewed.access
+                assert SurrealDBConnectionManager.get_refresh_token() == renewed.refresh
+                assert fresh is not client
+                assert await SurrealDBConnectionManager.get_client() is fresh
+                assert await _client.query(fresh, _WHO) == [record, _RENEW_ACCESS]
+        finally:
+            await _drop_renew_access()
+
+    async def test_a_client_after_a_drop_without_reconnect_renews_the_expired_session(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        try:
+            async with _exchange_server("ws", reconnect=False) as (proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                record, _access = await _client.query(client, _WHO)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+                await _Watch(client).cut(proxy, until="disconnected")
+
+                fresh = await SurrealDBConnectionManager.get_client()
+
+                renewed = _stored()
+                assert spent == [first.refresh]
+                assert events == [renewed]
+                assert renewed is not None and renewed.access != first.access and renewed.refresh != first.refresh
+                assert fresh is not client
+                assert await _client.query(fresh, _WHO) == [record, _RENEW_ACCESS]
+        finally:
+            await _drop_renew_access()
+
+    async def test_another_event_loops_first_client_renews_the_expired_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            async with _exchange_server("ws") as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                record, _access = await _client.query(client, _WHO)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                other = await _who_on_another_loop()
+
+                assert other == [record, _RENEW_ACCESS]
+                renewed = _stored()
+                assert spent == [first.refresh]
+                assert events == [renewed]
+                assert renewed is not None and renewed.access != first.access and renewed.refresh != first.refresh
+        finally:
+            await _drop_renew_access()
+
+    async def test_two_loops_replaying_at_once_spend_the_refresh_token_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            async with _exchange_server("ws") as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                record, _access = await _client.query(client, _WHO)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                fresh, other = await asyncio.gather(SurrealDBConnectionManager.reconnect(), _who_on_another_loop())
+
+                assert other == [record, _RENEW_ACCESS]
+                assert await _client.query(fresh, _WHO) == [record, _RENEW_ACCESS]
+                renewed = _stored()
+                assert spent == [first.refresh], "single-flight across event loops"
+                assert events == [renewed]
+                assert renewed is not None and renewed.refresh != first.refresh
+        finally:
+            await _drop_renew_access()
+
+    async def test_without_renew_access_reconnect_forgets_the_expired_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            async with _exchange_server("ws", renew_access=False) as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                events = _auth_events()
+                spent = _exchanges(monkeypatch)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                with pytest.raises(SurrealDbAuthenticationError, match="restoring the session"):
+                    await SurrealDBConnectionManager.reconnect()
+
+                assert spent == []
+                assert events == [None]
+                assert _stored() is None
+                fresh = await SurrealDBConnectionManager.get_client()
+                assert fresh is not client
+                assert await _client.query(fresh, "RETURN [$auth.id, $token.ID];") == [None, "root"]
+                assert first.refresh is not None
+        finally:
+            await _drop_renew_access()
+
+    @pytest.mark.parametrize("how", ["revoked", "refused"])
+    async def test_a_refresh_token_that_cannot_renew_forgets_the_expired_session(
+        self, monkeypatch: pytest.MonkeyPatch, how: str
+    ) -> None:
+        try:
+            async with _exchange_server("ws") as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                assert first.refresh is not None
+                if how == "revoked":
+                    await SurrealDBConnectionManager.revoke_tokens()
+                else:
+                    # Spent elsewhere: the server refuses the stored refresh token from then on.
+                    async with SurrealDBConnectionManager.ephemeral_client() as elsewhere:
+                        await _client.refresh(elsewhere, first.access, first.refresh)
+                events = _auth_events()
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                with pytest.raises(SurrealDbAuthenticationError, match="restoring the session"):
+                    await SurrealDBConnectionManager.reconnect()
+
+                assert _stored() is None
+                if how == "refused":
+                    assert events == [AuthTokens(first.access, None), None], "the refused refresh token goes first"
+                else:
+                    assert events == [None]
+                fresh = await SurrealDBConnectionManager.get_client()
+                assert fresh is not client
+                assert await _client.query(fresh, "RETURN [$auth.id, $token.ID];") == [None, "root"]
+        finally:
+            await _drop_renew_access()
+
+    async def test_a_connection_failure_during_the_renewal_keeps_the_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        try:
+            async with _exchange_server("ws") as (_proxy, client, _refreshable):
+                first = await _short_refreshable_session(client)
+                record, _access = await _client.query(client, _WHO)
+                events = _auth_events()
+                refresh = _client.refresh
+                failing = [True]
+
+                async def unreachable(target: Any, access: str, refresh_token: str) -> Any:
+                    if failing[0]:
+                        error = SurrealDbConnectionError("Can't reach the database.")
+                        error.retryable = True
+                        raise error
+                    return await refresh(target, access, refresh_token)
+
+                monkeypatch.setattr(_client, "refresh", unreachable)
+                await asyncio.sleep(4.0)  # a 1 s token: expired for 3 s at least
+
+                with pytest.raises(SurrealDbConnectionError) as caught:
+                    await SurrealDBConnectionManager.reconnect()
+
+                assert str(caught.value) == "The connection dropped while restoring the session."
+                assert caught.value.retryable is True
+                assert _stored() == first, "the session is kept"
+                assert events == []
+                assert await SurrealDBConnectionManager.get_client() is client, "nothing changed"
+
+                failing[0] = False
+                fresh = await SurrealDBConnectionManager.reconnect()
+
+                renewed = _stored()
+                assert events == [renewed]
+                assert renewed is not None and renewed.refresh != first.refresh
+                assert await _client.query(fresh, _WHO) == [record, _RENEW_ACCESS]
         finally:
             await _drop_renew_access()
 

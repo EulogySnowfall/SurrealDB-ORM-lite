@@ -1700,8 +1700,8 @@ class SurrealDBConnectionManager:
         :param configured: the same without it — what the client is when the token is refused.
         :param publish: stamps and caches the client under the given fingerprint and stamp kind (``"stored"`` when
             the stored session was replayed, else ``"configured"``).
-        :param replay: how the stored session is replayed, :meth:`_replay_session` by default (the embedded slot
-            tracks its owner session around it).
+        :param replay: how the stored session is replayed, :meth:`_replay_session` with ``renew=True`` by default
+            (a server URL); the embedded slot passes its own, which tracks its owner session and never renews.
         """
         # Deliberately after the client is opened and OUTSIDE the except of the open. A dead token
         # is not a connection failure — the socket is up, the configured credentials worked,
@@ -1713,7 +1713,8 @@ class SurrealDBConnectionManager:
         # get_client() take the fast path and run statements as the configured root user while
         # the record identity is still being established.
         try:
-            await (cls._replay_session if replay is None else replay)(client)
+            # The default replay is the server URL's (the per-loop cache): the only one that renews the session.
+            await (cls._replay_session(client, renew=True) if replay is None else replay(client))
         except SurrealDbConnectionError:
             # The connection itself failed during the replay: nothing is known about the client's
             # identity, and the stored session was kept for the next attempt.
@@ -1770,15 +1771,25 @@ class SurrealDBConnectionManager:
 
     @classmethod
     @_routed("current")
-    async def _replay_session(cls, client: Any) -> None:
+    async def _replay_session(cls, client: Any, *, renew: bool = False) -> None:
         """Re-establish the stored identity on a freshly built connection.
 
         Clients are per event loop and are dropped whenever a loop dies (issue #163), so
         without this a ``reconnect()`` would silently hand back the configured root identity
         — a privilege change nobody asked for, and one that fails open rather than closed.
 
-        A rejected token is forgotten before raising, so the next call connects normally
-        instead of failing forever on a credential the caller can no longer see.
+        With *renew* — the per-loop clients of a server URL only (v0.51.0) — a stored access token the server refuses
+        is renewed with the stored refresh token (``renew_access``, SurrealDB 3.x: :meth:`_renew_on_client`,
+        single-flight across event loops) and the renewed one put on *client*, which then carries the stored session.
+        The embedded engine never passes it: it keeps its v0.25.0 path, with no renewal.
+
+        A token that is still refused (no renewal, no refresh token, renewal refused or revoked) is forgotten before
+        raising — by the access token the server refused, so a pair stored or rotated meanwhile stays — and the next
+        call connects normally instead of failing forever on a credential the caller can no longer see.
+
+        :raises SurrealDbConnectionError: retryable, the session kept, when the connection failed while the session
+            was put back or renewed; or when another identity was stored during the renewal (the next call replays it).
+        :raises SurrealDbAuthenticationError: the stored session was refused, and forgotten.
         """
         token = cls.__session_token
         if token is None:
@@ -1795,12 +1806,25 @@ class SurrealDBConnectionManager:
             if is_connection_failure(exc, client):
                 # The network failed, not the token: keep the session for the next attempt. A
                 # brief outage during a reconnect must not log the application out for good.
-                error = SurrealDbConnectionError("The connection dropped while restoring the session.")
-                error.retryable = True
-                raise error from exc
-            # Forgotten only if it still is the session this replay sent: one stored meanwhile is not the refused one.
-            cls._set_stored(None, expected=replayed)
-            raise wrap_auth_error(exc, "restoring the session on a new connection") from exc
+                raise _restore_dropped() from exc
+            if not renew:
+                # Forgotten only if it still is the session this replay sent: one stored meanwhile is not the refused one.
+                cls._set_stored(None, expected=replayed)
+                raise wrap_auth_error(exc, "restoring the session on a new connection") from exc
+            outcome = await cls._renew_on_client(client, replayed, exc)
+            if isinstance(outcome, str):
+                return  # the client carries the renewed session: published as stored, same identity as *replayed*
+            with contextlib.suppress(Exception):
+                client.token = previous
+            if isinstance(outcome, _client.Undecided):
+                # NO_DECISION: the connection failed, the session is kept. START_OVER: another identity is stored now;
+                # this client is not published as *replayed*, the next call replays what is stored then.
+                raise _restore_dropped() from exc
+            # Forgotten by the access token the server refused (a refused renewal already dropped the refresh token).
+            refused_access, reason = outcome
+            cls._forget_refused(refused_access)
+            cause = reason if isinstance(reason, Exception) else exc
+            raise wrap_auth_error(cause, "restoring the session on a new connection") from cause
 
     # ------------------------------------------------------------------
     # The embedded engine's slot (v0.25.0)
@@ -2015,7 +2039,7 @@ class SurrealDBConnectionManager:
         if cls.__session_token is None:
             await cls._replay_session(client)  # nothing to replay: no exchange
             return
-        await cls._embedded_exchange(client, lambda: cls._replay_session(client))
+        await cls._embedded_exchange(client, lambda: cls._replay_session(client, renew=False))
 
     @classmethod
     @_routed("current")
@@ -4609,6 +4633,14 @@ def _dropped_error() -> SurrealDbConnectionError:
     error = SurrealDbConnectionError(_DROPPED_TEXT)
     error.retryable = True
     error.may_have_run = False
+    return error
+
+
+def _restore_dropped() -> SurrealDbConnectionError:
+    """The retryable error of a stored session that could not be put back on a new client (the connection failed,
+    or another identity was stored meanwhile): the session is kept, and the next call replays what is stored then."""
+    error = SurrealDbConnectionError("The connection dropped while restoring the session.")
+    error.retryable = True
     return error
 
 
