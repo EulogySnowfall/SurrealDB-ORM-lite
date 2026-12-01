@@ -333,7 +333,9 @@ exactly what ends a stream.
 - **Closing the connection ends it.** `close_connection()` releases every reader on its event
   loop before the socket goes, and `close_all_connections()` releases every reader on every
   loop, so an ordinary shutdown does not leave a wedged task behind. Leaving a `watch()` block
-  afterwards does not reconnect: with the connection gone there is nothing left to kill.
+  afterwards does not reconnect: with the connection gone there is nothing left to kill. A stream still starting
+  when the connection closes fails its start with `SurrealDbConnectionError` (v0.51.0), even when the server answered
+  the `LIVE SELECT` as the socket closed: it used to wait forever in that case.
 - **A timed-out read does _not_ end it.** Cancelling a pending read loses nothing; the next read
   picks up where it left off.
 - **A WebSocket that drops on its own does _not_ end it** (v0.21.0): the stream resubscribes —
