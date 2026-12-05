@@ -11,7 +11,7 @@ only**. Lite stays usable on existing 2.x deployments without forcing a server u
 
 | SurrealDB Version                                 | SDK Version | Status                               |
 | ------------------------------------------------- | ----------- | ------------------------------------ |
-| 4.0.1                                             | 3.0         | ✅ Tested                            |
+| 4.0.2                                             | 3.0         | ✅ Tested                            |
 | 3.3.5                                             | 3.0         | ✅ Tested                            |
 | 2.7.0                                             | 3.0         | ✅ Tested                            |
 | Embedded engine (SDK 3.0.0: SurrealDB 4.0.0 core) | 3.0         | ✅ Tested (in-process, `[embedded]`) |
