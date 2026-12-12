@@ -3560,8 +3560,8 @@ class BaseSurrealModel(BaseModel):
         names, under ``serialize_by_alias=True``). A sub-model read only through an ``AliasPath``
         of several steps raises ``ValueError``: no key a read takes can hold it. A model whose
         sub-models read and write their fields by name only sends its dump unchanged. A model
-        that itself has ``serialize_by_alias=True`` dumps each field under its column, where its
-        sub-models are found and re-keyed alike (``_sub_keys.dump_key``).
+        that itself has ``serialize_by_alias=True`` may dump a field under a serialization-only
+        key. Resolve sub-models there before mapping top-level keys back to field names.
 
         What gets excluded depends on what omitting a field *means* in the statement being
         built, which is not the same for a create and a replace:
@@ -3601,9 +3601,16 @@ class BaseSurrealModel(BaseModel):
             excluded |= self.get_server_fields() - set(keep)
         payload = _sdk_values.kept(self, self.model_dump(exclude=excluded))
         for name, shape in _sub_keys.shapes_of(type(self)).items():
-            key = _sub_keys.dump_key(type(self), name)  # its column under the model's serialize_by_alias=True
+            key = _sub_keys.dump_key(type(self), name)
             if key in payload:
                 payload[key] = _sub_keys.rekeyed(shape, getattr(self, name, None), payload[key], caller=False)
+        cls = type(self)
+        if cls.model_config.get("serialize_by_alias"):
+            # A forced model_dump(by_alias=False) would also change nested models.
+            names = {_sub_keys.dump_key(cls, name): name for name in cls.model_fields}
+            if len(names) != len(cls.model_fields):
+                raise ValueError(f"{cls.__name__}: multiple fields share a serialization key")
+            payload = {names.get(key, key): value for key, value in payload.items()}
         return self._columns_for(payload)
 
     @classmethod
