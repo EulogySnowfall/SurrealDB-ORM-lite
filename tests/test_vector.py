@@ -6922,6 +6922,11 @@ _KNN_NEEDS_AN_INDEX = (
     "search without an index, as in `<|2,EUCLIDEAN|>`."
 )
 
+#: The first SurrealDB release that writes the records a KNN operator in the ``WHERE`` of an ``UPDATE`` or ``DELETE``
+#: selects (4.0 refuses that statement), and refuses a ``LIVE SELECT`` whose condition holds one, in its words.
+_KNN_IN_WRITES_FROM = (4, 1, 0)
+_KNN_IN_A_LIVE_QUERY = "A KNN operator is not supported in a LIVE SELECT query"
+
 #: The raw statements of the pins, each a literal string, every value bound (``$q`` the query vector).
 _PIN_K_ONLY = "SELECT VALUE id FROM vec_doc WHERE embedding <|2|> $q;"
 _PIN_EF_BELOW_K = "SELECT VALUE id FROM vec_doc WHERE embedding <|4,3|> $q;"
@@ -7199,13 +7204,25 @@ class TestLinePinsE2E:
         ``WHERE`` holds the exact scan writes the two nearest on SurrealDB 3.x and every record on 2.x and the embedded
         engine, while it returns two records everywhere; next to a range on the indexed ``n``, an ``UPDATE`` writes no
         record on any engine, while on 3.x the same ``SELECT`` answers the two nearest. The 3.x half is strict: it
-        fails the day SurrealDB 3.x writes those records, when that row is to be rewritten."""
+        fails the day SurrealDB 3.x writes those records, when that row is to be rewritten. SurrealDB 4.0 refuses both
+        writes; from 4.1.0 each writes, and returns, the two nearest — of the range next to it."""
         async with _vec(kind) as client:
             await _apply_ddl(client, _PIN_WRITE_DDL)
             await _apply_ddl(client, _seed_statements("vec_pin_w", numbered=True))
             await _apply_ddl(client, _seed_statements("vec_pin_r", numbered=True))
             await _compaction.wait_for_defined_indexes(client, _PIN_WRITE_DDL)
             major = await _major(client)
+            if await _release(client) >= _KNN_IN_WRITES_FROM:
+                returned = await _client.query(client, _PIN_W_UPDATE, {"q": _Q})
+                written = await _keys(client, _PIN_W_HITS)
+                ranged = await _client.query(client, _PIN_R_UPDATE, {"a": 2, "q": _Q})
+                ranged_written = await _keys(client, _PIN_R_HITS)
+                selected = await _keys(client, _PIN_R_SELECT, a=2, q=_Q)
+                assert sorted(str(row["id"].id) for row in returned) == ["d1", "d2"], f"{_ROW_WRITES}: 4.1 returns them"
+                assert written == ["d1", "d2"], f"{_ROW_WRITES}: SurrealDB 4.1 writes the K nearest"
+                assert sorted(str(row["id"].id) for row in ranged) == ["d4", "d6"], f"{_ROW_WRITES}: 4.1, the range's"
+                assert ranged_written == selected == ["d4", "d6"], f"{_ROW_WRITES}: 4.1 writes the range's K nearest"
+                return
             if major >= 4:
                 refused = [
                     await _refusals(client, _PIN_W_UPDATE, q=_Q),
@@ -7298,9 +7315,15 @@ class TestLinePinsE2E:
         """README section 37, *Not supported* (``live()`` and ``watch()`` with ``similar_to()``, the reason the ORM's
         refusal gives): SurrealDB accepts a live query whose condition holds the KNN operator and never notifies it —
         not even the create of a record nearest the query vector, which a live query on the whole table reports. Over
-        WebSocket, on every server line (the embedded engine has no live queries)."""
+        WebSocket, on every server line (the embedded engine has no live queries); from 4.1.0 the server refuses that
+        live query instead."""
         async with _vec_models("ws") as client:
             await _seed(client)
+            if await _release(client) >= _KNN_IN_WRITES_FROM:
+                with pytest.raises(ServerError) as refused:
+                    await _client.query(client, _LIVE_KNN, {})
+                assert _KNN_IN_A_LIVE_QUERY in str(refused.value), "SurrealDB 4.1 refuses a KNN in a LIVE SELECT"
+                return
             nearest_id = await _client.query(client, _LIVE_KNN, {})
             every_id = await _client.query(client, _LIVE_ALL, {})
             try:

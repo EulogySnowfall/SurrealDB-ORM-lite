@@ -4596,23 +4596,38 @@ def _notified(major: int) -> list[tuple[str, RecordID, tuple[str, int, float]]]:
     return [("UPDATE", _NEW, ("new", 2, 3.0)), ("CREATE", _GONE, ("gone", 1, 3.0)), *emptied]
 
 
-def _payload_ids(major: int) -> list[RecordID | None]:
-    """The ``id`` each notification's record holds on *major* (measured on 3.3.4, 3.1.5 and 2.7.0): none on 3.x — the
-    envelope's ``record`` names the view record —, the record's own on 2.x. ``watch()`` yields it as received."""
-    return [None, None, None] if major >= 3 else [_NEW, _GONE, _GONE, _GONE]
+#: The first SurrealDB release whose view notifications carry the view record's ``id`` again (issue #476).
+_VIEW_PAYLOAD_ID_FROM = (4, 1, 0)
+
+
+async def _release(client: Any) -> tuple[int, int, int]:
+    """``(major, minor, patch)`` of the engine *client* talks to: ``"surrealdb-4.1.0"`` → ``(4, 1, 0)``."""
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", await client.version())
+    assert match is not None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _payload_ids(release: tuple[int, int, int]) -> list[RecordID | None]:
+    """The ``id`` each notification's record holds on *release* (measured on 3.3.4, 3.1.5, 2.7.0 and 4.1.0): none on
+    3.x and 4.0 — the envelope's ``record`` names the view record —, the record's own on 2.x and from 4.1.0.
+    ``watch()`` yields it as received."""
+    if release >= _VIEW_PAYLOAD_ID_FROM:
+        return [_NEW, _GONE, _GONE]
+    return [None, None, None] if release[0] >= 3 else [_NEW, _GONE, _GONE, _GONE]
 
 
 class TestViewLiveE2E:
     """AC-14 (E2E, both lines, WebSocket only: the embedded engine has no live queries): ``watch()`` on a view model
     notifies the records SurrealDB recomputes when the source changes — a group emptied by a delete is one ``DELETE``
     on 3.x, an ``UPDATE`` with a count of 0 then a ``DELETE`` on 2.x (M12) —, its envelopes as received (no ``id`` in
-    a 3.x ``result``), and ``live()`` yields ``MvStats`` instances carrying the record id on both lines."""
+    a 3.x or 4.0 ``result``), and ``live()`` yields ``MvStats`` instances carrying the record id on both lines."""
 
     async def test_watch_notifies_the_view_changes_per_line(self) -> None:
         async with _mv("ws") as client:
             await _save_orders()
             await MvStats.define_view()
             major = await _major(client)
+            release = await _release(client)
             async with MvStats.objects().watch() as stream:
                 await _churn_groups()
                 envelopes = await _take(stream, len(_notified(major)))
@@ -4622,7 +4637,7 @@ class TestViewLiveE2E:
             for envelope, result in zip(envelopes, results, strict=True)
         ]
         assert seen == _notified(major)
-        assert [result.get("id") for result in results] == _payload_ids(major)
+        assert [result.get("id") for result in results] == _payload_ids(release)
 
     async def test_live_yields_typed_instances(self) -> None:
         async with _mv("ws") as client:
@@ -5108,7 +5123,7 @@ _PART_NEEDLES_33 = {
         "every line; write raw SurrealQL over a view the same way.",
         "`live()` instances carry the record id on both lines; `watch()` yields the server's envelopes as received: on "
         "3.x their `result` has no `id` ([surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)), "
-        "read `record`.",
+        "nor on 4.0 (4.1.0 carries it again), read `record`.",
         "On SurrealDB 3.x a live query on a view filtered on `id` never notifies (the server's view notifications carry "
         "no id, [surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)); filter on the view's "
         'fields, e.g. `filter(status="paid")`.',
