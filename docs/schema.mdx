@@ -507,9 +507,9 @@ print([(str(order.id), order.amount) for order in await PaidOrder.objects().orde
 - `live()` instances carry the record id on both lines; `watch()` yields the server's envelopes as received: on 3.x
   their `result` has no `id` ([surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)), nor on
   4.0 (4.1.0 carries it again), read `record`.
-- On SurrealDB 3.x a live query on a view filtered on `id` never notifies (the server's view notifications carry no
-  id, [surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)); filter on the view's fields,
-  e.g. `filter(status="paid")`.
+- On SurrealDB 3.x and 4.0 a live query on a view filtered on `id` never notifies (the server's view notifications
+  carry no id, [surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)); filter on the view's
+  fields, e.g. `filter(status="paid")`. It notifies on 2.x and from 4.1.0.
 
 ### Writes are refused
 

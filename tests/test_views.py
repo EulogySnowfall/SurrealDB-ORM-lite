@@ -4639,6 +4639,25 @@ class TestViewLiveE2E:
         assert seen == _notified(major)
         assert [result.get("id") for result in results] == _payload_ids(release)
 
+    async def test_a_live_query_filtered_on_id_per_line(self) -> None:
+        """A live query on a view filtered on ``id`` notifies the ``UPDATE`` of the ``new`` group on 2.x and from
+        4.1.0 (measured on 4.1.0), and nothing on 3.x and 4.0 (surrealdb/surrealdb#7607)."""
+        async with _mv("ws") as client:
+            await _save_orders()
+            await MvStats.define_view()
+            release = await _release(client)
+            notifies = release[0] < 3 or release >= _VIEW_PAYLOAD_ID_FROM
+            async with MvStats.objects().filter(id=["new"]).watch() as stream:
+                await _churn_groups()
+                if notifies:
+                    envelopes = await _take(stream, 1)
+                else:
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(_take(stream, 1), timeout=1.5)
+                    envelopes = []
+        seen = [(envelope["action"], envelope["record"], envelope["result"]["total"]) for envelope in envelopes]
+        assert seen == ([("UPDATE", _NEW, 2)] if notifies else [])
+
     async def test_live_yields_typed_instances(self) -> None:
         async with _mv("ws") as client:
             await _save_orders()
@@ -5124,9 +5143,9 @@ _PART_NEEDLES_33 = {
         "`live()` instances carry the record id on both lines; `watch()` yields the server's envelopes as received: on "
         "3.x their `result` has no `id` ([surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)), "
         "nor on 4.0 (4.1.0 carries it again), read `record`.",
-        "On SurrealDB 3.x a live query on a view filtered on `id` never notifies (the server's view notifications carry "
-        "no id, [surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)); filter on the view's "
-        'fields, e.g. `filter(status="paid")`.',
+        "On SurrealDB 3.x and 4.0 a live query on a view filtered on `id` never notifies (the server's view "
+        "notifications carry no id, [surrealdb/surrealdb#7607](https://github.com/surrealdb/surrealdb/issues/7607)); "
+        'filter on the view\'s fields, e.g. `filter(status="paid")`. It notifies on 2.x and from 4.1.0.',
     ),
     "Writes are refused": (
         "`TypeError`",
