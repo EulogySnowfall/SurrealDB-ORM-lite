@@ -4,8 +4,10 @@
 
 name: Dependabot Auto-merge
 
+# pull_request, not pull_request_target: GitHub blocks pull_request_target on public repositories by default,
+# and every run ended in startup_failure from 2026-12-03 (#480).
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -29,9 +31,12 @@ jobs:
     steps:
       - name: Check if Dependabot PR
         id: check
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
         run: |
           IS_DEPENDABOT="false"
-          if [[ "${{ github.actor }}" == "dependabot[bot]" ]]; then
+          if [[ "$PR_AUTHOR" == "dependabot[bot]" && "$ACTOR" == "dependabot[bot]" ]]; then
             IS_DEPENDABOT="true"
           fi
           echo "is-dependabot=$IS_DEPENDABOT" >> $GITHUB_OUTPUT
@@ -151,7 +156,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          token: ${{ secrets.PAT_TOKEN }}
+          token: ${{ secrets.PAT_TOKEN || github.token }}
 
       - name: Get Dependabot metadata
         id: dependabot-metadata
@@ -270,4 +275,4 @@ jobs:
 
           gh pr merge --auto --squash "$BRANCH"
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ secrets.PAT_TOKEN || github.token }}

@@ -107,6 +107,25 @@ class TestMixedLinesJob:
 
 
 class TestDependabotAutomerge:
+    def test_it_runs_on_pull_request(self) -> None:
+        """Issue #480: GitHub blocks ``pull_request_target`` on public repositories by default.
+
+        Every run of the workflow ended in ``startup_failure`` from 2026-12-03, so no Dependabot pull request was
+        merged or versioned. It runs on ``pull_request``, which also runs Dependabot's branch as Dependabot sent it.
+        """
+        text = _text("dependabot-automerge.yml")
+        trigger = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        assert re.search(r"^  pull_request:\n    types: \[opened, synchronize, reopened\]$", trigger, re.MULTILINE), trigger
+        assert "pull_request_target" not in trigger, trigger
+
+    def test_it_acts_on_dependabot_pull_requests_only(self) -> None:
+        """The pull request's author and the event's actor are both Dependabot, read from the environment."""
+        block = _job("dependabot-automerge.yml", "check-dependabot")
+        assert "PR_AUTHOR: ${{ github.event.pull_request.user.login }}" in block, block
+        assert "ACTOR: ${{ github.actor }}" in block, block
+        assert '[[ "$PR_AUTHOR" == "dependabot[bot]" && "$ACTOR" == "dependabot[bot]" ]]' in block, block
+        assert '${{ github.actor }}" ==' not in block, "the actor must not be expanded into the shell"
+
     def test_it_tests_the_three_pinned_lines(self) -> None:
         block = _job("dependabot-automerge.yml", "test-dependabot")
         for line, pin_file in PIN_FILES.items():
