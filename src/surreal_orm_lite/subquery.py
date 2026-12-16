@@ -36,6 +36,9 @@ value is read as ``Subquery(qs)`` — sends **one** statement, inside which the 
   (``LET $_sq0 = <array> [];``, :data:`EMPTY`), so a missing table reads as empty on every line, as the ORM reads any
   missing table. Any other error is the
   server's, relayed unchanged: a subquery is never read as empty because an error mentions its table.
+  SurrealDB 4.1 refuses a ``<|K,EF|>`` search in a ``LET`` of a block whose table does not exist as a search without
+  a vector index (:func:`knn_needs_an_index`), before it looks for the table: there the ORM asks the server about
+  each subquery table in turn, and a confirmed missing one is bound to ``[]`` the same way.
 
 :class:`SubqueryCompiler` is what one statement's subqueries share: the ``LET`` s, the tables they read, the
 ``variables()`` merged into the statement and the querysets being rendered.
@@ -58,7 +61,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from . import routing as _routing
-from ._sdk import NotFoundError, ThrownError
+from ._sdk import NotFoundError, ServerError, ThrownError
 
 if TYPE_CHECKING:
     from .query_set import QuerySet
@@ -82,6 +85,12 @@ FIRST_VALUE_LOOKUPS: Final = frozenset({"exact", "gt", "gte", "lt", "lte", "cont
 _MISSING_TABLE: Final = re.compile(r"The table '([^']+)' does not exist")
 #: The prefix SurrealDB 3.1 gives that message when a ``LET`` inside a block reads the table (a ``ThrownError``).
 _THROWN_PREFIX: Final = "An error occurred: "
+#: SurrealDB 4.1's refusal of a ``<|K,EF|>`` search on a field without an HNSW or DiskANN index, matched whole
+#: (``fullmatch``): the server sends it for a ``LET`` inside a block whose table does not exist too.
+_KNN_NEEDS_AN_INDEX: Final = re.compile(
+    r"Invalid query: The KNN operator `<\|\d+,\d+\|>` needs an HNSW or DiskANN index on `[^`]+`; define one, or name a "
+    r"distance to search without an index, as in `<\|\d+,EUCLIDEAN\|>`\."
+)
 #: Asks the server whether a table exists, the name bound as ``$table``: SurrealDB 3.x answers a ``NotFoundError``
 #: naming it when it does not (``LIMIT 1``: 3.1 answers ``[]`` to ``LIMIT 0`` without looking), rows or ``[]``
 #: when it does; 2.x and the embedded engine always answer rows or ``[]``.
@@ -183,6 +192,18 @@ def missing_table(exc: BaseException) -> str | None:
         match = _MISSING_TABLE.fullmatch(message.removeprefix(_THROWN_PREFIX))
         return match.group(1) if match else None
     return None
+
+
+def knn_needs_an_index(exc: BaseException) -> bool:
+    """Whether *exc* is the server's own refusal of a ``<|K,EF|>`` search on a field without a vector index.
+
+    SurrealDB refuses that search from 4.0.1 on. SurrealDB 4.1.0 gives the same refusal for a search in a ``LET``
+    inside a block whose table does not exist (the same ``SELECT`` on its own says that the table does not exist), so
+    this refusal alone never tells a missing table from a missing index: the ORM reads a subquery as empty only once
+    the server confirms that its table does not exist (:data:`TABLE_PROBE`). Only the server's exact form, as an
+    ``InternalError`` (a ``ServerError`` of kind ``Internal``) whose whole message is the refusal, is read.
+    """
+    return isinstance(exc, ServerError) and exc.kind == "Internal" and _KNN_NEEDS_AN_INDEX.fullmatch(str(exc)) is not None
 
 
 def _same_value(a: object, b: object) -> bool:

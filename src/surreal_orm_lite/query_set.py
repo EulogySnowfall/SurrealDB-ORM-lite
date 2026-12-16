@@ -1867,11 +1867,21 @@ class QuerySet:
         - naming another table, as a ``NotFoundError``: the outer table's own, which reads as no rows. Once no
           ``LET`` reads the outer table, an error naming it is that.
 
+        SurrealDB 4.1's refusal of a KNN search without a vector index (:func:`subquery.knn_needs_an_index`), which
+        it also gives for a ``LET`` inside a block whose table does not exist, asks about each table of
+        *subquery_tables* in turn (sorted): the first the server confirms missing raises ``_MissingSubqueryTable``;
+        when every one exists, the refusal is relayed.
+
         Raises:
             _MissingSubqueryTable: the server confirmed that a table of *subquery_tables* does not exist.
         """
         if not subquery_tables:
             return isinstance(exc, NotFoundError)
+        if _subquery.knn_needs_an_index(exc):
+            for probed in sorted(subquery_tables):
+                if await self._table_is_missing(probed):
+                    raise _subquery._MissingSubqueryTable(probed) from exc
+            return False
         table = _subquery.missing_table(exc)
         if table is None:
             return False
