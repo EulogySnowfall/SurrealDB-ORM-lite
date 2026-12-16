@@ -151,12 +151,25 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # The version bump PR must start CI: its auto-merge waits on the strict CI Success check, and nothing is
+      # tagged or published without it. The workflow's default identity starts no workflow, so the release steps
+      # use the release identity only. A Dependabot run on pull_request sees it only when it is configured for
+      # Dependabot (#480): stop here, visibly, and leave the Dependabot PR open rather than merge it unversioned.
+      - name: Require the release identity
+        env:
+          RELEASE_IDENTITY: ${{ secrets.PAT_TOKEN }}
+        run: |
+          if [[ -z "$RELEASE_IDENTITY" ]]; then
+            echo "::error title=Version bump not configured::The release identity is not configured for Dependabot runs, so no version bump PR could start CI (#480). The Dependabot PR stays open."
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-          token: ${{ secrets.PAT_TOKEN || github.token }}
+          token: ${{ secrets.PAT_TOKEN }}
 
       - name: Get Dependabot metadata
         id: dependabot-metadata
@@ -275,4 +288,4 @@ jobs:
 
           gh pr merge --auto --squash "$BRANCH"
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN || github.token }}
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}

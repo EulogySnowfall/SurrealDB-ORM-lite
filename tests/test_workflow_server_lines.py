@@ -126,6 +126,56 @@ class TestDependabotAutomerge:
         assert '[[ "$PR_AUTHOR" == "dependabot[bot]" && "$ACTOR" == "dependabot[bot]" ]]' in block, block
         assert '${{ github.actor }}" ==' not in block, "the actor must not be expanded into the shell"
 
+    RELEASE = "${{ secrets.PAT_TOKEN }}"
+
+    @staticmethod
+    def _guard() -> str:
+        """The shell of the step that stops the ``automerge`` job when the release identity is not configured."""
+        block = _job("dependabot-automerge.yml", "automerge")
+        step = block.split("- name: Require the release identity\n", 1)
+        assert len(step) == 2, "the automerge job lost its release identity guard"
+        script = step[1].split("run: |\n", 1)[1]
+        lines = []
+        for line in script.splitlines():
+            if line.strip() and not line.startswith(" " * 10):
+                break
+            lines.append(line[10:])
+        return "\n".join(lines)
+
+    def test_the_release_steps_have_no_silent_fallback(self) -> None:
+        """Issue #480: the version bump PR must start CI, or its strict ``CI Success`` check never reports.
+
+        Pushed and opened by the workflow's default identity, the branch starts no workflow at all, so the PR's
+        auto-merge waits forever and nothing is tagged or published while every job stays green. The release steps
+        use the release identity only, and the guard below makes its absence a visible failure.
+        """
+        block = _job("dependabot-automerge.yml", "automerge")
+        assert "github.token" not in block, "a fallback would let the version bump PR wait silently forever"
+        assert f"token: {self.RELEASE}" in block.split("uses: actions/checkout", 1)[1].split("- name:", 1)[0]
+        assert f"GH_TOKEN: {self.RELEASE}" in block.split("- name: Create version bump PR", 1)[1]
+
+    def test_the_guard_runs_first(self) -> None:
+        """The guard stops the job before the Dependabot pull request is merged, so it stays open and visible."""
+        block = _job("dependabot-automerge.yml", "automerge")
+        steps = re.findall(r"^      - name: (.+)$", block, re.MULTILINE)
+        assert steps[0] == "Require the release identity", steps
+        assert f"RELEASE_IDENTITY: {self.RELEASE}" in block.split("- name: Checkout code", 1)[0]
+
+    @needs_bash
+    @pytest.mark.parametrize(("value", "code"), [("", 1), ("configured", 0)])
+    def test_the_guard_fails_when_the_release_identity_is_missing(self, value: str, code: int) -> None:
+        result = subprocess.run(
+            ["bash", "-c", self._guard()],
+            env={"RELEASE_IDENTITY": value, "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == code, result
+        if code:
+            assert result.stdout.startswith("::error title="), result.stdout
+            assert "#480" in result.stdout, result.stdout
+
     def test_it_tests_the_three_pinned_lines(self) -> None:
         block = _job("dependabot-automerge.yml", "test-dependabot")
         for line, pin_file in PIN_FILES.items():
