@@ -1114,7 +1114,7 @@ class TestRollbackUnit:
 
     async def test_a_target_that_is_not_a_str(self, tmp_path: Path) -> None:
         with pytest.raises(TypeError) as raised:
-            await MigrationExecutor(tmp_path).rollback(None)
+            await MigrationExecutor(tmp_path).rollback(None)  # type: ignore[arg-type]
         assert str(raised.value) == (
             "rollback(): target must be a str — a migration name, or '' to roll back every migration —, not NoneType."
         )
