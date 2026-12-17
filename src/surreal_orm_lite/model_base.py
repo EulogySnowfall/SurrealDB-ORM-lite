@@ -3599,17 +3599,32 @@ class BaseSurrealModel(BaseModel):
         excluded = {"id", *self.get_computed_fields()}
         if not replace:
             excluded |= self.get_server_fields() - set(keep)
+        cls = type(self)
+        names: dict[str, str] = {}
+        if cls.model_config.get("serialize_by_alias"):
+            for name, field in cls.model_fields.items():
+                if name in excluded or field.exclude is True:
+                    continue
+                key = _sub_keys.dump_key(cls, name)
+                if key in names:
+                    raise ValueError(
+                        f"{cls.__name__}: multiple fields share a serialization key {key!r}: "
+                        f"{names[key]!r} and {name!r}"
+                    )
+                names[key] = name
+            for key in self.model_extra or {}:
+                if key in names and key not in excluded:
+                    raise ValueError(
+                        f"{cls.__name__}: extra key {key!r} collides with a serialized field; "
+                        "migrate the old serialization-only column before writing"
+                    )
         payload = _sdk_values.kept(self, self.model_dump(exclude=excluded))
         for name, shape in _sub_keys.shapes_of(type(self)).items():
             key = _sub_keys.dump_key(type(self), name)
             if key in payload:
                 payload[key] = _sub_keys.rekeyed(shape, getattr(self, name, None), payload[key], caller=False)
-        cls = type(self)
         if cls.model_config.get("serialize_by_alias"):
             # A forced model_dump(by_alias=False) would also change nested models.
-            names = {_sub_keys.dump_key(cls, name): name for name in cls.model_fields}
-            if len(names) != len(cls.model_fields):
-                raise ValueError(f"{cls.__name__}: multiple fields share a serialization key")
             payload = {names.get(key, key): value for key, value in payload.items()}
         return self._columns_for(payload)
 
