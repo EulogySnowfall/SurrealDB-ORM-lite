@@ -671,7 +671,8 @@ except ValueError as error:
   read would pick its neighbours by their vectors now.
 - `live()`/`watch()` ([section 21](/realtime#21-live-queries-real-time-notifications)) refuse `similar_to()`, and a `Subquery`
   holding it, before any request: SurrealDB accepts a live query whose condition holds the vector search but never
-  notifies it. Read the nearest records with `similar_to()` and watch them by id.
+  notifies it (from 4.1.0 the server refuses that live query itself). Read the nearest records with `similar_to()` and
+  watch them by id.
 - `changes()` ([section 22](/realtime#22-change-feeds-changes)): a change feed refuses `similar_to()` (`SurrealDbError`).
 - `MTREE` indexes (SurrealDB 3.x refuses them; one stored under a declared index's name is redefined `HNSW`), the
   `MINKOWSKI`, `JACCARD` and `PEARSON` distances, `F16` vectors and `DISKANN` indexes, and `concurrently`.

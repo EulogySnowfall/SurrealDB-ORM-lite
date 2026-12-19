@@ -39,7 +39,7 @@ SERVER_TABLE_WIDTHS = [136, 175, 181, 250, 38]
 #: The 2.x/3.x/4.x table's header cells. Its 4.x column (index 3) was added in v0.50.0: :func:`table_rows` leaves it
 #: out of that table's rows, so each release's test keeps reading its capability, 2.x, 3.x and Since cells; the
 #: v0.50.0 tests read the whole rows (:func:`server_rows_4x`).
-SERVER_HEADER = ["ORM capability", "SurrealDB 2.6.x / 2.7.x", "SurrealDB 3.2.x / 3.3.x", "SurrealDB 4.0.x", "Since"]
+SERVER_HEADER = ["ORM capability", "SurrealDB 2.6.x / 2.7.x", "SurrealDB 3.2.x / 3.3.x", "SurrealDB 4.0.x / 4.1.x", "Since"]
 SERVER_4X_COLUMN = 3
 #: Every line of the embedded table is 539 characters, its columns 96, 316, 113 and 9 wide (re-measured in v0.50.0).
 EMBEDDED_TABLE_LINE = 539
