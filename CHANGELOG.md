@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.2] - 2026-12-19
+
+### Changed
+
+- The 4.x test line moved to SurrealDB 4.1.0 (`.surrealdb-version4x`, the CI matrix, the README and the compatibility
+  guide). The ORM supports the same server lines as before: 2.x, 3.x and 4.x.
+  ([#476](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/476))
+
+### Fixed
+
+- A `Subquery` that holds a `similar_to()` search over a table that does not exist reads as empty on SurrealDB
+  4.1.0, as on every other line. 4.1.0 answers that case with its refusal of a KNN search without a vector index,
+  which the ORM no longer takes for a missing index: it asks the server about each subquery table in turn, and binds
+  to an empty list only the one the server confirms missing; any other refusal is relayed unchanged.
+- `live()` and `watch()` over a `similar_to()` queryset keep refusing before any request, whose reason now says that
+  from SurrealDB 4.1.0 the server refuses that live query itself.
+
+### Notes
+
+- SurrealDB 4.1.0 differs from 4.0 in three places the ORM pins in its tests: a `WHERE` with a KNN operator in an
+  `UPDATE` or `DELETE` writes the nearest records instead of being refused; a live query on a materialized view
+  filtered on `id` notifies again, and its `watch()` envelopes carry the record id; a live query whose condition holds
+  a KNN operator is refused by the server. The [compatibility guide](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/compatibility.md)
+  and the view and search guides say so.
+
 ## [0.50.17] - 2026-12-19
 
 ### Fixed
