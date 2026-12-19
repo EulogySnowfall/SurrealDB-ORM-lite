@@ -752,9 +752,7 @@ class TestSerializationAliasIsNotAColumnRename:
             id: str
             nick: str = Field(default="", serialization_alias="nickOut")
 
-        assert Person(id="a", nick="new", other="value")._write_payload() == {
-            "nick": "new", "other": "value"
-        }
+        assert Person(id="a", nick="new", other="value")._write_payload() == {"nick": "new", "other": "value"}
 
     def test_excluded_field_does_not_collide(self) -> None:
         class Person(BaseSurrealModel):

@@ -3608,12 +3608,11 @@ class BaseSurrealModel(BaseModel):
                 key = _sub_keys.dump_key(cls, name)
                 if key in names:
                     raise ValueError(
-                        f"{cls.__name__}: multiple fields share a serialization key {key!r}: "
-                        f"{names[key]!r} and {name!r}"
+                        f"{cls.__name__}: multiple fields share a serialization key {key!r}: {names[key]!r} and {name!r}"
                     )
                 names[key] = name
             for key in self.model_extra or {}:
-                if key in names and key not in excluded:
+                if key in names:
                     raise ValueError(
                         f"{cls.__name__}: extra key {key!r} collides with a serialized field; "
                         "migrate the old serialization-only column before writing"

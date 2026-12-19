@@ -262,7 +262,7 @@ a name the read paths do not look for.
 With `serialize_by_alias=True`, a top-level `nick: str = Field(serialization_alias="nickOut")`
 still writes to `nick`. Adding `alias="nickname"` writes to `nickname`. Only the Pydantic dump uses
 `nickOut`. If two fields share a serialization key, the dump loses one value, so the ORM raises
-`ValueError` before writing. Existing rows under an output-only key need a separate migration.
+`ValueError` before writing. With `extra="allow"`, a row stored under `nickOut` loads that key as an extra and cannot be written until migrated. For example, `UPDATE person SET nick = nickOut, nickOut = NONE WHERE nickOut != NONE` moves the value to the column the ORM reads.
 
 The map has to be unambiguous, and the ORM checks it the first time it is used: an alias that
 collides with another field's name, or two fields sharing one column, raises `ValueError`.
