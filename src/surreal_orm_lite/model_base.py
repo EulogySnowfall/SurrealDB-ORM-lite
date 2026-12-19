@@ -3560,8 +3560,8 @@ class BaseSurrealModel(BaseModel):
         names, under ``serialize_by_alias=True``). A sub-model read only through an ``AliasPath``
         of several steps raises ``ValueError``: no key a read takes can hold it. A model whose
         sub-models read and write their fields by name only sends its dump unchanged. A model
-        that itself has ``serialize_by_alias=True`` dumps each field under its column, where its
-        sub-models are found and re-keyed alike (``_sub_keys.dump_key``).
+        that itself has ``serialize_by_alias=True`` may dump a field under a serialization-only
+        key. Resolve sub-models there before mapping top-level keys back to field names.
 
         What gets excluded depends on what omitting a field *means* in the statement being
         built, which is not the same for a create and a replace:
@@ -3599,11 +3599,32 @@ class BaseSurrealModel(BaseModel):
         excluded = {"id", *self.get_computed_fields()}
         if not replace:
             excluded |= self.get_server_fields() - set(keep)
+        cls = type(self)
+        names: dict[str, str] = {}
+        if cls.model_config.get("serialize_by_alias"):
+            for name, field in cls.model_fields.items():
+                if name in excluded or field.exclude is True:
+                    continue
+                key = _sub_keys.dump_key(cls, name)
+                if key in names:
+                    raise ValueError(
+                        f"{cls.__name__}: multiple fields share a serialization key {key!r}: {names[key]!r} and {name!r}"
+                    )
+                names[key] = name
+            for key in self.model_extra or {}:
+                if key in names:
+                    raise ValueError(
+                        f"{cls.__name__}: extra key {key!r} collides with a serialized field; "
+                        "migrate the old serialization-only column before writing"
+                    )
         payload = _sdk_values.kept(self, self.model_dump(exclude=excluded))
         for name, shape in _sub_keys.shapes_of(type(self)).items():
-            key = _sub_keys.dump_key(type(self), name)  # its column under the model's serialize_by_alias=True
+            key = _sub_keys.dump_key(type(self), name)
             if key in payload:
                 payload[key] = _sub_keys.rekeyed(shape, getattr(self, name, None), payload[key], caller=False)
+        if cls.model_config.get("serialize_by_alias"):
+            # A forced model_dump(by_alias=False) would also change nested models.
+            payload = {names.get(key, key): value for key, value in payload.items()}
         return self._columns_for(payload)
 
     @classmethod
