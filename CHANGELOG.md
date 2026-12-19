@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stored session the server refuses when the connection comes back is forgotten and the requests that waited raise
   `SurrealDbAuthenticationError`, unless its refresh token renews it (`renew_access=True`, SurrealDB 3.x and 4.x).
   `renew_access=False` never spends the refresh token on its own; `refresh_tokens()` always does.
+- If another identity's session is stored while a renewal runs, `refresh_tokens()` raises
+  `SurrealDbAuthenticationError` instead of returning a pair that was never stored, and a refused request is never
+  replayed under a session another call stored meanwhile.
 - `signin()` and `signup()` on a server URL exchange the credentials on a short-lived connection, then authenticate the
   shared connection with the access token: one more connection per call.
 - The configured user is signed in through the SDK and renewed before its token expires, also after `invalidate()`:
