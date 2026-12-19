@@ -6097,8 +6097,10 @@ class TestWriteByIdsE2E:
 
     @pytest.mark.parametrize("kind", _KINDS)
     async def test_a_table_that_does_not_exist(self, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        """SurrealDB 3.x refuses the ``LET`` on a table that does not exist: confirmed missing, the ids are bound to
-        ``[]`` and the write is sent again, as for every subquery table; 2.x and the embedded engine answer none."""
+        """The write path: SurrealDB 3.x refuses the ``LET`` of this writing block on a table that does not exist;
+        SurrealDB 4.1.0 refuses it as a KNN search without a vector index (issue #476). Either way, confirmed missing,
+        the ids are bound to ``[]`` and the write is sent again, as for every subquery table; 2.x and the embedded
+        engine answer none."""
         async with _vec_models(kind) as client:
             major = await _major(client)
             calls = _spy(monkeypatch, client)
@@ -6109,6 +6111,30 @@ class TestWriteByIdsE2E:
             assert sent == [*_query(_UPDATE_NEAREST), *_query(TABLE_PROBE), *_query(_UPDATE_NONE)]
         else:
             assert sent == _query(_UPDATE_NEAREST)
+
+    @pytest.mark.parametrize("kind", _KINDS)
+    async def test_a_read_of_a_table_that_does_not_exist(self, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The read path of the same subquery is unchanged on every line, 4.1.0 included (issue #476): from SurrealDB 3
+        the server says that the subquery's table (then the outer one) does not exist (``NotFoundError``), never the
+        KNN refusal, and the ORM reads it as empty; 2.x answers none."""
+        seen: list[BaseException] = []
+        reads_as_empty = QuerySet._reads_as_empty
+
+        async def recording(self: QuerySet, exc: ServerError, subquery_tables: frozenset[str]) -> bool:
+            seen.append(exc)
+            return await reads_as_empty(self, exc, subquery_tables)
+
+        monkeypatch.setattr(QuerySet, "_reads_as_empty", recording)
+        async with _vec_models(kind) as client:
+            major = await _major(client)
+            read = await VecDoc.objects().filter(id__in=Subquery(VecRanked.objects().similar_to("embedding", _Q, 2))).exec()
+        assert read == []
+        if major >= 3:
+            assert seen, "the server answers a read of a missing subquery table with an error"
+            assert {type(exc).__name__ for exc in seen} == {"NotFoundError"}, seen
+            assert "'vec_ranked' does not exist" in str(seen[0]), seen
+        else:
+            assert seen == []
 
 
 class TestWriteByIdsTxE2E:
