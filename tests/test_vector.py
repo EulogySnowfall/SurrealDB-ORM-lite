@@ -4256,7 +4256,7 @@ _VT1 = (
 )
 _VL1 = (
     "A live query cannot honour similar_to(): SurrealDB accepts a LIVE SELECT whose condition holds a KNN operator but "
-    "never notifies it."
+    "never notifies it, and from 4.1.0 refuses that live query."
 )
 _VL2 = (
     "A live query cannot use a Subquery that holds similar_to(): the nearest records change with every write, and "

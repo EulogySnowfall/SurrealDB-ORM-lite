@@ -3545,7 +3545,7 @@ class QuerySet:
         ``search()`` (v0.35.0) is refused first, on its own: SurrealDB accepts a live query whose condition holds a
         full-text match and never notifies it; the refusal names the subquery form, which notifies. ``similar_to()``
         (v0.36.0) next, on its own too: SurrealDB accepts a live query whose condition holds a KNN operator and never
-        notifies it.
+        notifies it, and from 4.1.0 refuses it.
         """
         if self._search:
             raise SurrealDbError(_search.live_refused())
