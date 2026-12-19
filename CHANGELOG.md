@@ -15,10 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A `Subquery` that holds a `similar_to()` search over a table that does not exist reads as empty on SurrealDB
-  4.1.0, as on every other line. 4.1.0 answers that case with its refusal of a KNN search without a vector index,
-  which the ORM no longer takes for a missing index: it asks the server about each subquery table in turn, and binds
-  to an empty list only the one the server confirms missing; any other refusal is relayed unchanged.
+- `bulk_update()`, `bulk_delete()` and `patch()` on a `similar_to()` queryset, or a write by filter whose `Subquery`
+  holds `similar_to()`, over a table that does not exist, write nothing on SurrealDB 4.1.0 instead of raising its
+  KNN-without-index `InternalError`, as on every other line. 4.1.0 gives that refusal for the `LET` of such a write's
+  block, before it looks for the table (reads are unchanged: the server says that the table does not exist, and the
+  ORM reads it as empty). The ORM no longer takes that refusal for a missing index there: it asks the server about
+  each subquery table in turn, and binds to an empty list only the one the server confirms missing; any other refusal
+  is relayed unchanged. ([#476](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/476))
 - `live()` and `watch()` over a `similar_to()` queryset keep refusing before any request, whose reason now says that
   from SurrealDB 4.1.0 the server refuses that live query itself.
 

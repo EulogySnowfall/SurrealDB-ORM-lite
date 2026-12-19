@@ -36,9 +36,10 @@ value is read as ``Subquery(qs)`` — sends **one** statement, inside which the 
   (``LET $_sq0 = <array> [];``, :data:`EMPTY`), so a missing table reads as empty on every line, as the ORM reads any
   missing table. Any other error is the
   server's, relayed unchanged: a subquery is never read as empty because an error mentions its table.
-  SurrealDB 4.1 refuses a ``<|K,EF|>`` search in a ``LET`` of a block whose table does not exist as a search without
-  a vector index (:func:`knn_needs_an_index`), before it looks for the table: there the ORM asks the server about
-  each subquery table in turn, and a confirmed missing one is bound to ``[]`` the same way.
+  SurrealDB 4.1 refuses a ``<|K,EF|>`` search in a ``LET`` inside a block that writes (``UPDATE``/``DELETE``) whose
+  table does not exist as a search without a vector index (:func:`knn_needs_an_index`), before it looks for the
+  table (a read still says that the table does not exist): there the ORM asks the server about each subquery table
+  in turn, and a confirmed missing one is bound to ``[]`` the same way.
 
 :class:`SubqueryCompiler` is what one statement's subqueries share: the ``LET`` s, the tables they read, the
 ``variables()`` merged into the statement and the querysets being rendered.
@@ -198,10 +199,11 @@ def knn_needs_an_index(exc: BaseException) -> bool:
     """Whether *exc* is the server's own refusal of a ``<|K,EF|>`` search on a field without a vector index.
 
     SurrealDB refuses that search from 4.0.1 on. SurrealDB 4.1.0 gives the same refusal for a search in a ``LET``
-    inside a block whose table does not exist (the same ``SELECT`` on its own says that the table does not exist), so
-    this refusal alone never tells a missing table from a missing index: the ORM reads a subquery as empty only once
-    the server confirms that its table does not exist (:data:`TABLE_PROBE`). Only the server's exact form, as an
-    ``InternalError`` (a ``ServerError`` of kind ``Internal``) whose whole message is the refusal, is read.
+    inside a block that writes (``UPDATE``/``DELETE``) whose table does not exist (the same ``LET`` before a read, or
+    the ``SELECT`` on its own, says that the table does not exist), so this refusal alone never tells a missing table
+    from a missing index: the ORM reads a subquery as empty only once the server confirms that its table does not
+    exist (:data:`TABLE_PROBE`). Only the server's exact form, as an ``InternalError`` (a ``ServerError`` of kind
+    ``Internal``) whose whole message is the refusal, is read.
     """
     return isinstance(exc, ServerError) and exc.kind == "Internal" and _KNN_NEEDS_AN_INDEX.fullmatch(str(exc)) is not None
 

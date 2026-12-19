@@ -651,7 +651,8 @@ class TestMissingTableMatcher:
 
 
 #: SurrealDB 4.1.0's refusal of a ``<|K,EF|>`` search without a vector index, which it also gives for such a search in
-#: a ``LET`` inside a block whose table does not exist (measured over WebSocket and HTTP).
+#: a ``LET`` inside a block that writes (``UPDATE``/``DELETE``) whose table does not exist (measured over WebSocket
+#: and HTTP; a read there still gets the server's ``NotFoundError``).
 _KNN_REFUSAL = (
     "Invalid query: The KNN operator `<|2,100|>` needs an HNSW or DiskANN index on `embedding`; define one, or name a "
     "distance to search without an index, as in `<|2,EUCLIDEAN|>`."

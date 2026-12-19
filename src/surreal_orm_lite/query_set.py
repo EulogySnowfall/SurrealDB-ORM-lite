@@ -1868,9 +1868,9 @@ class QuerySet:
           ``LET`` reads the outer table, an error naming it is that.
 
         SurrealDB 4.1's refusal of a KNN search without a vector index (:func:`subquery.knn_needs_an_index`), which
-        it also gives for a ``LET`` inside a block whose table does not exist, asks about each table of
-        *subquery_tables* in turn (sorted): the first the server confirms missing raises ``_MissingSubqueryTable``;
-        when every one exists, the refusal is relayed.
+        it also gives for a ``LET`` inside a block that writes (``UPDATE``/``DELETE``) whose table does not exist,
+        asks about each table of *subquery_tables* in turn (sorted): the first the server confirms missing raises
+        ``_MissingSubqueryTable``; when every one exists, the refusal is relayed.
 
         Raises:
             _MissingSubqueryTable: the server confirmed that a table of *subquery_tables* does not exist.
