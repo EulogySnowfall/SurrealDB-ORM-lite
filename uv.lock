@@ -2418,7 +2418,7 @@ wheels = [
 
 [[package]]
 name = "surreal-orm-lite"
-version = "0.50.17"
+version = "0.51.1"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },

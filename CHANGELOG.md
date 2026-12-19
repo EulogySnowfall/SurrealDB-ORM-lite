@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.51.1] - 2026-12-19
+
+### Changed
+
+- The SurrealDB 4.x line is tested against v4.0.2 (was v4.0.1): `.surrealdb-version4x`, the CI matrix, the README, the
+  getting-started note and the compatibility guide follow the new pin
+  ([#475](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/475)).
+- Development dependencies: ruff 0.17.6 to 0.17.7 and nbconvert 7.17.2 to 7.18.0, which replaces bleach and tinycss2
+  with turbohtml ([#478](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/478),
+  [#479](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/479)).
+
+### Fixed
+
+- The `Dependabot Auto-merge` workflow runs on `pull_request` instead of `pull_request_target`, which GitHub now blocks
+  by default on public repositories: every run had ended in `startup_failure` since 2026-12-03, so no Dependabot pull
+  request was tested, merged or versioned. It also stops with a clear error, leaving the Dependabot pull request open,
+  when the version bump pull request could not start CI.
+
+### Notes
+
+- No library code changes: the package behaves exactly as 0.50.17. The documentation tests read the SurrealDB pins from
+  the `.surrealdb-version*` files, so a pin bump synced by `scripts/sync_surrealdb_pins.py --fix` no longer needs test
+  edits ([#480](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/480)).
+
 ## [0.50.17] - 2026-12-19
 
 ### Fixed
