@@ -698,6 +698,71 @@ class TestSerializationAliasIsNotAColumnRename:
     deliberately ignores. Letting the two disagree wrote rows under a name no read path ever
     looks for — the value landed in the database and became unreachable."""
 
+    @pytest.mark.asyncio
+    async def test_serialization_alias_with_alias_dump(self) -> None:
+        class Person(BaseSurrealModel):
+            model_config = SurrealConfigDict(serialize_by_alias=True, populate_by_name=True)
+            id: str
+            nick: str = Field(default="", serialization_alias="nickOut")
+            city: str = Field(default="", alias="town", serialization_alias="cityOut")
+            age: int = 0
+
+        person = Person(id="a", nick="Ada", city="London", age=30)
+        assert person._write_payload() == {"nick": "Ada", "town": "London", "age": 30}
+        async with orm_client("Person") as client:
+            await person.save()
+            row = await _raw_row(client, "Person", "a")
+            assert row["nick"] == "Ada" and row["town"] == "London"
+            assert "nickOut" not in row and "cityOut" not in row
+            found = await Person.objects().filter(nick="Ada").exec()
+            assert len(found) == 1 and found[0].city == "London"
+
+    def test_empty_serialization_alias_is_not_a_column(self) -> None:
+        class Contact(BaseSurrealModel):
+            model_config = SurrealConfigDict(serialize_by_alias=True)
+            id: str
+            nick: str = Field(default="Ada", serialization_alias="")
+
+        assert Contact(id="a")._write_payload() == {"nick": "Ada"}
+
+    def test_ambiguous_dump_keys_refused(self) -> None:
+        class Duplicate(BaseSurrealModel):
+            model_config = SurrealConfigDict(serialize_by_alias=True)
+            id: str
+            nick: str = Field(default="", serialization_alias="name")
+            name: str = ""
+
+        with pytest.raises(ValueError, match="multiple fields share a serialization key"):
+            Duplicate(id="x")._write_payload()
+
+    def test_extra_cannot_overwrite_serialized_field(self) -> None:
+        class Person(BaseSurrealModel):
+            model_config = SurrealConfigDict(serialize_by_alias=True, extra="allow")
+            id: str
+            nick: str = Field(default="", serialization_alias="nickOut")
+
+        person = Person.model_validate({"id": "a", "nickOut": "old"})
+        person.nick = "new"
+        with pytest.raises(ValueError, match="nickOut.*migrat"):
+            person._write_payload()
+
+    def test_noncolliding_extra_is_preserved(self) -> None:
+        class Person(BaseSurrealModel):
+            model_config = SurrealConfigDict(serialize_by_alias=True, extra="allow")
+            id: str
+            nick: str = Field(default="", serialization_alias="nickOut")
+
+        assert Person(id="a", nick="new", other="value")._write_payload() == {"nick": "new", "other": "value"}
+
+    def test_excluded_field_does_not_collide(self) -> None:
+        class Person(BaseSurrealModel):
+            model_config = SurrealConfigDict(serialize_by_alias=True)
+            id: str
+            nick: str = Field(default="new", serialization_alias="name")
+            name: str = Field(default="hidden", exclude=True)
+
+        assert Person(id="a")._write_payload() == {"nick": "new"}
+
     def test_payload_follows_the_orm_map_not_pydantic(self) -> None:
         class Mixed(BaseSurrealModel):
             id: str

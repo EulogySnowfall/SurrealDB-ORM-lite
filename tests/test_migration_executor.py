@@ -42,7 +42,7 @@ import sys
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import pytest
 
@@ -3612,6 +3612,98 @@ async def _populated(tmp_path: Path, client: Any, *extra: Operation) -> tuple[Mi
     return executor, first
 
 
+class _Migrates(Protocol):
+    """What :func:`_migrate_through_conflicts` needs of an executor."""
+
+    async def migrate(self) -> list[str]: ...
+
+    async def get_applied_migrations(self) -> list[str]: ...
+
+
+#: How many times :func:`_migrate_through_conflicts` runs ``migrate()`` before it lets a conflict fail the test.
+_MIGRATE_ATTEMPTS = 5
+
+#: The pause before the n-th replay of ``migrate()`` is ``n`` times this many seconds.
+_MIGRATE_BACKOFF = 0.05
+
+
+async def _migrate_through_conflicts(executor: _Migrates, *, pause: float = _MIGRATE_BACKOFF) -> list[str]:
+    """Run ``executor.migrate()``, again after a retryable ``SurrealDbConflictError`` (E-C1), and return the names of
+    every migration its attempts applied, in order.
+
+    SurrealDB 4.0.1 (issue #474), on a populated table, can refuse at ``COMMIT`` — about 1 % of the time over ws, with
+    nothing concurrent — a ``DEFINE FIELD`` transaction sent right after another one committed: "Transaction
+    conflict: Write conflict, retry the transaction". The executor reports it as the retryable E-C1 conflict and the
+    refused migration's batch is rolled back whole, so running ``migrate()`` again applies that migration and the ones
+    after it, as a caller would. The migrations applied before the conflict stay applied, so the names come from the
+    tracking table (the last call's return value ends them).
+
+    Only ``SurrealDbConflictError`` is replayed, at most :data:`_MIGRATE_ATTEMPTS` times in all with a short growing
+    *pause*; any other error — ``FieldChangeRefusedError`` and every ``MigrationStatementError`` included — propagates
+    at once, and the last conflict fails the test.
+    """
+    before = await executor.get_applied_migrations()
+    for attempt in range(1, _MIGRATE_ATTEMPTS + 1):
+        try:
+            last = await executor.migrate()
+        except SurrealDbConflictError:
+            if attempt == _MIGRATE_ATTEMPTS:
+                raise
+            await asyncio.sleep(pause * attempt)
+            continue
+        applied = [name for name in await executor.get_applied_migrations() if name not in before]
+        assert applied[len(applied) - len(last) :] == last, (applied, last)
+        return applied
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
+class _FlakyExecutor:
+    """A stand-in for ``MigrationExecutor``: each ``migrate()`` call applies the next names of *plan* — and then raises
+    the matching error of *errors* (``None``: returns them) — as a batch the server refused after the ones before it."""
+
+    def __init__(self, plan: list[list[str]], errors: list[BaseException | None]) -> None:
+        self.plan = plan
+        self.errors = errors
+        self.applied: list[str] = []
+        self.calls = 0
+
+    async def migrate(self) -> list[str]:
+        names, error = self.plan[self.calls], self.errors[self.calls]
+        self.calls += 1
+        self.applied.extend(names)
+        if error is not None:
+            raise error
+        return names
+
+    async def get_applied_migrations(self) -> list[str]:
+        return list(self.applied)
+
+
+class TestMigrateThroughConflicts:
+    """Issue #474: the test helper replays ``migrate()`` only on the retryable ``SurrealDbConflictError``, a bounded
+    number of times, and returns every name applied across its attempts."""
+
+    async def test_a_conflict_is_replayed_and_the_names_add_up(self) -> None:
+        conflict = SurrealDbConflictError("Migration '0003_nick' was not applied: a concurrent transaction conflicted")
+        executor = _FlakyExecutor([["0002_wider"], ["0003_nick"]], [conflict, None])
+        assert await _migrate_through_conflicts(executor, pause=0) == ["0002_wider", "0003_nick"]
+        assert executor.calls == 2
+
+    async def test_any_other_error_propagates_at_once(self) -> None:
+        refused = FieldChangeRefusedError("refused", migration="0004_code", table="fr_person", field="code")
+        executor = _FlakyExecutor([[]], [refused])
+        with pytest.raises(FieldChangeRefusedError):
+            await _migrate_through_conflicts(executor, pause=0)
+        assert executor.calls == 1
+
+    async def test_the_attempts_are_bounded(self) -> None:
+        attempts = _MIGRATE_ATTEMPTS
+        executor = _FlakyExecutor([[]] * attempts, [SurrealDbConflictError("conflict")] * attempts)
+        with pytest.raises(SurrealDbConflictError):
+            await _migrate_through_conflicts(executor, pause=0)
+        assert executor.calls == attempts
+
+
 class FrSynced(BaseSurrealModel):
     """D25: a SCHEMAFULL table made by ``define_table()``, ``age int``."""
 
@@ -3695,13 +3787,14 @@ class TestFieldRuleE2E:
             executor, first = await _populated(tmp_path, client)
             wider = _write(tmp_path, "wider", [AlterField("fr_person", "age", "int | string", previous_type="int")], [first])
             optional = _write(tmp_path, "nick", [AddField("fr_person", "nick", "option<string>")], [wider])
-            assert await executor.migrate() == [wider, optional]
+            # SurrealDB 4.0.1 can refuse a DEFINE FIELD sent right after another with a retryable conflict (#474).
+            assert await _migrate_through_conflicts(executor) == [wider, optional]
             required = _write(tmp_path, "code", [AddField("fr_person", "code", "string")], [optional])
             if major < 4:
-                assert await executor.migrate() == [required]
+                assert await _migrate_through_conflicts(executor) == [required]
                 return
             with pytest.raises(FieldChangeRefusedError) as raised:
-                await executor.migrate()
+                await _migrate_through_conflicts(executor)
             assert (raised.value.table, raised.value.field) == ("fr_person", "code")
             assert "code" not in await _fields(client, "fr_person")
 
