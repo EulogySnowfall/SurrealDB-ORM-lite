@@ -51,6 +51,7 @@ from surreal_orm_lite.subquery import (
     SubqueryCompiler,
     _MissingSubqueryTable,
     _same_value,
+    knn_needs_an_index,
     missing_table,
     reads_a_let,
     subquery_of,
@@ -647,6 +648,82 @@ class TestMissingTableMatcher:
     )
     def test_anything_else_is_none(self, error: Exception) -> None:
         assert missing_table(error) is None
+
+
+#: SurrealDB 4.1.0's refusal of a ``<|K,EF|>`` search without a vector index, which it also gives for such a search in
+#: a ``LET`` inside a block that writes (``UPDATE``/``DELETE``) whose table does not exist (measured over WebSocket
+#: and HTTP; a read there still gets the server's ``NotFoundError``).
+_KNN_REFUSAL = (
+    "Invalid query: The KNN operator `<|2,100|>` needs an HNSW or DiskANN index on `embedding`; define one, or name a "
+    "distance to search without an index, as in `<|2,EUCLIDEAN|>`."
+)
+
+
+class TestKnnNeedsAnIndexMatcher:
+    """``knn_needs_an_index()`` reads only the server's exact refusal, an ``InternalError`` whose whole message is it:
+    the sentence inside another error, another kind or another sentence is not that refusal (issue #476)."""
+
+    def test_the_server_form(self) -> None:
+        assert knn_needs_an_index(InternalError("Internal", _KNN_REFUSAL))
+        assert knn_needs_an_index(
+            InternalError("Internal", _KNN_REFUSAL.replace("<|2,100|>", "<|10,40|>").replace("`embedding`", "`meta.v`"))
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            InternalError("Internal", f'Could not cast into `int` using input `"{_KNN_REFUSAL}"`'),
+            InternalError("Internal", f"{_KNN_REFUSAL}\n"),
+            InternalError("Internal", _KNN_REFUSAL.removeprefix("Invalid query: ")),
+            ServerError("Thrown", _KNN_REFUSAL),
+            ThrownError("Thrown", _KNN_REFUSAL),
+            Exception(_KNN_REFUSAL),
+            InternalError(
+                "Internal",
+                "Invalid query: A KNN operator in the WHERE of an UPDATE or DELETE needs a vector index on the field; "
+                "define one, or write `UPDATE (SELECT id FROM ... WHERE ...)`.",
+            ),
+            _not_found(),
+        ],
+        ids=["quoted", "trailing-newline", "no-prefix", "other-kind", "thrown", "plain", "write-refusal", "not-found"],
+    )
+    def test_anything_else_is_not(self, error: Exception) -> None:
+        assert not knn_needs_an_index(error)
+
+
+class TestKnnRefusalProbesSubqueryTables:
+    """On that refusal, ``_reads_as_empty()`` asks the server about each subquery table in turn (sorted): the first it
+    confirms missing is sent again as empty; when all exist, the refusal is relayed. Another error asks nothing."""
+
+    @staticmethod
+    def _probing(monkeypatch: pytest.MonkeyPatch, missing: set[str]) -> list[str]:
+        asked: list[str] = []
+
+        async def table_is_missing(_self: QuerySet, table: str) -> bool:
+            asked.append(table)
+            return table in missing
+
+        monkeypatch.setattr(QuerySet, "_table_is_missing", table_is_missing)
+        return asked
+
+    async def test_a_confirmed_missing_table(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked = self._probing(monkeypatch, {"sq_post"})
+        refusal = InternalError("Internal", _KNN_REFUSAL)
+        with pytest.raises(_MissingSubqueryTable) as raised:
+            await SqPerson.objects()._reads_as_empty(refusal, frozenset({"sq_post", "sq_person"}))
+        assert (raised.value.table, raised.value.__cause__, asked) == ("sq_post", refusal, ["sq_person", "sq_post"])
+
+    async def test_every_table_exists(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked = self._probing(monkeypatch, set())
+        refusal = InternalError("Internal", _KNN_REFUSAL)
+        assert await SqPerson.objects()._reads_as_empty(refusal, frozenset({"sq_post", "sq_person"})) is False
+        assert asked == ["sq_person", "sq_post"]
+
+    async def test_another_error_asks_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        asked = self._probing(monkeypatch, {"sq_post"})
+        other = InternalError("Internal", "Invalid query: something else")
+        assert await SqPerson.objects()._reads_as_empty(other, frozenset({"sq_post"})) is False
+        assert asked == []
 
 
 # --- AC-2: the compiled text (spec §6.5) -----------------------------------------------------------
