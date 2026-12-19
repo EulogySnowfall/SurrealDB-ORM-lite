@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.50.17] - 2026-12-19
+
+### Fixed
+
+- With `serialize_by_alias=True`, `save()` (with or without `server_values=`), `update()`, `upsert()`,
+  `bulk_create()` and the `save()` of a `BaseSurrealEdge` now write each top-level field under its database column (its
+  `alias`, else its name) instead of its output-only `serialization_alias`
+  ([#451](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/451)). `merge()` and `bulk_update()` already
+  wrote to the column and are unchanged. Two fields sharing a serialization key, or an extra stored under a field's
+  serialization key, now raise `ValueError` before any write. Same on SurrealDB 2.x, 3.x and 4.x. Thanks
+  [@mikeyerke](https://github.com/mikeyerke) ([#477](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/477)).
+
+### Notes
+
+- Upgrading: a row that 0.50.16 or earlier wrote through one of these paths holds the value under the serialization
+  key, where reads never look, whatever the model's `extra` setting. Move it to the column before the row's next
+  `update()` or `upsert()`, whose full replace drops that key; see
+  [Field aliases](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/models.md#field-aliases) for the
+  `UPDATE` statement.
+
 ## [0.50.16] - 2026-11-30
 
 ### Removed

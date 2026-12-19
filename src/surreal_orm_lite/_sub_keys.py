@@ -246,13 +246,13 @@ def dump_key(model: type[BaseModel], name: str) -> str:
     Pydantic's rule for the model's own ``serialize_by_alias``: ``serialization_alias``, else ``alias`` (an
     ``alias_generator`` fills both), else the name; the name when the model dumps by name. Cached once Pydantic has
     completed the class. Used where a field's value is looked up in a dump of the **top-level** model, whose keys are
-    columns under ``serialize_by_alias=True`` (#218).
+    serialization keys under ``serialize_by_alias=True`` (#218, #451).
     """
     keys = _DUMP_KEYS.get(model)
     if keys is None:
         by_alias = bool(model.model_config.get("serialize_by_alias"))
         keys = {
-            field: (info.serialization_alias or info.alias or field) if by_alias else field
+            field: info.serialization_alias if by_alias and info.serialization_alias is not None else field
             for field, info in model.model_fields.items()
         }
         if model.__pydantic_complete__:

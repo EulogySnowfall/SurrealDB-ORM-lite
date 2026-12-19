@@ -245,6 +245,11 @@ describe something other than a renamed column and are left entirely to Pydantic
 payloads follow the ORM's map, not `model_dump(by_alias=True)`, so a row can never land under
 a name the read paths do not look for.
 
+With `serialize_by_alias=True`, a top-level `nick: str = Field(serialization_alias="nickOut")`
+still writes to `nick`. Adding `alias="nickname"` writes to `nickname`. Only the Pydantic dump uses
+`nickOut`. If two fields share a serialization key, the dump loses one value, so the ORM raises
+`ValueError` before writing. With `extra="allow"`, a row stored under `nickOut` loads that key as an extra and cannot be written until migrated. For example, `UPDATE person SET nick = nickOut, nickOut = NONE WHERE nickOut != NONE` moves the value to the column the ORM reads.
+
 The map has to be unambiguous, and the ORM checks it the first time it is used: an alias that
 collides with another field's name, or two fields sharing one column, raises `ValueError`.
 Either shape would make the payload's two keys collapse into one and silently drop a field.
@@ -330,7 +335,7 @@ await Member.objects().filter(id="ada").bulk_update(profile={"firstName": "Ada"}
 - **`bulk_update()` and `merge(server_values=…)`** assign the field whole (`SET`), as before: the stored object is
   replaced, its keys those `save()` writes.
 - **A model dumped by alias.** The rule is the same when the `BaseSurrealModel` itself has `serialize_by_alias=True`
-  (its fields are then dumped under their columns): its sub-models are written under the same keys as without it.
+  (the ORM maps the dumped keys back to their columns): its sub-models are written under the same keys as without it.
 - A model whose sub-models read and write every field by its name only (no alias, no `populate_by_name`) sends exactly
   what it sent before.
 
