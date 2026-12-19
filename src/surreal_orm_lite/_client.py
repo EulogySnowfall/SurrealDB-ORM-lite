@@ -29,7 +29,7 @@ reached) and any other ``TransportError`` are retryable, but for an ``HttpStatus
 504 (the server's own refusal); ``TransportTimeoutError`` (a deadline set with
 ``get_client().timeout(…)``) and ``UnexpectedResponseError`` (a response the SDK cannot read) are not. Server errors
 (``ServerError`` and its subclasses) pass through unchanged. Every SDK call is made by ``_sdk_call(client, op)``
-(v0.51.0), which maps these errors, sets ``may_have_run`` (the request was handed to the transport and its answer
+(v0.52.0), which maps these errors, sets ``may_have_run`` (the request was handed to the transport and its answer
 never came: a lost connection or a deadline after the request was let through, or over HTTP after the client
 connected) and counts the call on its client while it runs (``in_flight()``). A request a shared HTTP client sent
 and the server refused with 401 is made once more when the connection renews access (``renew_access``): on a new
@@ -43,7 +43,7 @@ the ORM no longer serves refuse every request instead (``SurrealDbConnectionErro
 refusal caused by a drop is retryable (the retry runs on a new client of the ORM's, as in v0.40.3); a deliberate one
 (``close_connection()``, new settings, a closed loop, an unsupported server) is not, and replaces a drop's.
 
-Shared clients (v0.51.0): the configured user is signed in by the SDK itself, from the credentials the connection
+Shared clients (v0.52.0): the configured user is signed in by the SDK itself, from the credentials the connection
 manager gives the client (its ``auth=``), and renewed by it. Each shared WebSocket client carries a guard
 (:func:`guard`). When its reader stops and nothing replays the connection, the client refuses every request at once,
 including one that was already inside ``connect()``. When the SDK reconnects it, no request is let through before the
@@ -221,12 +221,12 @@ async def _sdk_call_once(client: Any, op: Callable[[Any], Awaitable[_T]]) -> _T:
 
 
 #: What a request on a shared HTTP client raises when the identity the manager put on the client could not be put
-#: back on it because a connection failed (v0.51.0): nothing was sent.
+#: back on it because a connection failed (v0.52.0): nothing was sent.
 _NOT_PUT_BACK = "The connection's identity could not be put back on the client; the request was not sent."
 
 
 async def _held_identity(client: Any) -> None:
-    """Before a request on the shared HTTP *client* that carries a session (v0.51.0): when the token the client holds
+    """Before a request on the shared HTTP *client* that carries a session (v0.52.0): when the token the client holds
     is the configured identity rather than that session — an identity the manager did not put on the client — the
     owner puts the session back (``GuardOwner._guard_lost``), or the error it decides is raised and nothing is sent.
 
@@ -265,7 +265,7 @@ def _holds_configured(client: Any, state: "ClientState") -> bool:
 
 
 async def _replay_target(client: Any, refused: SurrealDbConnectionError) -> Any:
-    """The client to make a refused request on once more, or ``None`` to raise *refused* (v0.51.0).
+    """The client to make a refused request on once more, or ``None`` to raise *refused* (v0.52.0).
 
     Only an HTTP 401 answered to a shared client whose connection renews its identity (``renew_access``) is replayed:
     its owner (:meth:`GuardOwner._http_refused`) decides by what it put on the client, and may raise instead.
@@ -618,7 +618,7 @@ def refusal(client: Any) -> SurrealDbConnectionError | None:
     """The error the next request on *client* raises once it was retired (:func:`refuse`), else ``None``.
 
     For a request that was already in flight when the client was retired and that the server still answered: its
-    caller can tell that the connection the answer belongs to is gone (v0.51.0).
+    caller can tell that the connection the answer belongs to is gone (v0.52.0).
     """
     connect = getattr(client, "__dict__", {}).get("connect")
     reason = getattr(connect, "_orm_refusal", None)
@@ -685,7 +685,7 @@ def refuse_on_drop(client: Any, reason: str) -> None:
 
 
 class ClientState:
-    """What the connection manager knows of one of its shared server clients (v0.51.0): the settings epoch it was
+    """What the connection manager knows of one of its shared server clients (v0.52.0): the settings epoch it was
     built under and the identity it last put on it.
 
     Kept on the client (``client._orm_state`` for HTTP, the :class:`_Guard` on ``client._orm_guard`` for WebSocket).
@@ -808,7 +808,7 @@ class Undecided(enum.Enum):
 
 
 class GuardOwner(Protocol):
-    """What the post-reconnect check of a guarded client asks of its owner, the connection manager (v0.51.0)."""
+    """What the post-reconnect check of a guarded client asks of its owner, the connection manager (v0.52.0)."""
 
     def _guard_superseded(self, client: Any, state: "_Guard") -> bool:
         """Whether *client* is no longer what the connection serves (older settings, another stored session)."""
@@ -1099,7 +1099,7 @@ class _Guard(ClientState):
 
 
 def guard(client: Any, *, sdk_reconnect: bool, epoch: int, dropped: str, owner: GuardOwner | None = None) -> _Guard | None:
-    """Install the connection manager's guard on the shared WebSocket *client* (v0.51.0), before its ``connect()``.
+    """Install the connection manager's guard on the shared WebSocket *client* (v0.52.0), before its ``connect()``.
 
     The guard follows the client's connection through the SDK's events. When nothing will replay the connection (the
     SDK's reconnect is off, or it gave up, or the client was closed), the client refuses every request from then on
@@ -1238,7 +1238,7 @@ def state_of(client: Any) -> ClientState | None:
 def track(
     client: Any, *, epoch: int, owner: GuardOwner | None = None, renew_access: bool = False, user: str | None = None
 ) -> ClientState | None:
-    """Give the shared HTTP *client* its :class:`ClientState` (v0.51.0); a no-op for any other object.
+    """Give the shared HTTP *client* its :class:`ClientState` (v0.52.0); a no-op for any other object.
 
     :param owner: the connection manager, asked what to do with a request the server refused with 401, and with a
         request made while the client holds the configured identity instead of its session (:func:`_held_identity`).

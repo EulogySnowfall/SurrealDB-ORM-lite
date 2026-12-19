@@ -47,9 +47,9 @@ async def proxied(
 ) -> AsyncIterator[CuttableProxy]:
     """An ORM connection routed through a cuttable proxy, with ``tables`` defined and dropped.
 
-    *reconnect* and *renew_access* are the connection's resilience settings (v0.51.0). They default to ``False``: the
+    *reconnect* and *renew_access* are the connection's resilience settings (v0.52.0). They default to ``False``: the
     tests of this file pin the v0.50.x drop path (the ORM replaces a dropped client on the next call) and the absence
-    of renewal; a test of the v0.51.0 defaults passes them explicitly.
+    of renewal; a test of the v0.52.0 defaults passes them explicitly.
 
     Cleanup goes through a *direct* connection, so it works whatever state the test left the
     proxy in (cut, refusing, or closed).
@@ -1389,7 +1389,7 @@ class TestReviewCloseDuringOpenE2E:
             await stream.stop()
 
 
-# ==================== v0.51.0 — live streams across an SDK reconnect (AC-11) ====================
+# ==================== v0.52.0 — live streams across an SDK reconnect (AC-11) ====================
 
 
 #: A fast SDK reconnect: its default number of attempts, short waits between them.
@@ -1520,12 +1520,12 @@ class TestStreamAcrossSdkReconnectE2E:
             assert await _direct_lives() == {}
 
 
-# ==================== v0.51.0 — reconnect() without a gap ====================
+# ==================== v0.52.0 — reconnect() without a gap ====================
 
 
 #: A request still running on the server when the test calls ``reconnect()``.
 _SLEEPING = "RETURN sleep(300ms);"
-#: A fast SDK reconnect, as the other v0.51.0 tests use.
+#: A fast SDK reconnect, as the other v0.52.0 tests use.
 _FAST = ReconnectPolicy(delay=0.05, max_delay=0.2)
 
 

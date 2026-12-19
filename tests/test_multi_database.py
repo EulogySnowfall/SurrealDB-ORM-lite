@@ -840,7 +840,7 @@ class TestConnectionConfig:
             ConnectionConfig(url="mem://", user=None, namespace="t", database="t")  # type: ignore[call-arg]
 
     def test_the_full_orms_fields_in_order_without_defaults(self) -> None:
-        """The full ORM's five fields first, in order and without defaults; v0.51.0 appends ``reconnect`` and
+        """The full ORM's five fields first, in order and without defaults; v0.52.0 appends ``reconnect`` and
         ``renew_access`` after them, with defaults (``tests/test_resilience.py``)."""
         fields = dataclasses.fields(ConnectionConfig)
         assert [field.name for field in fields] == [
@@ -1738,7 +1738,7 @@ async def _record_access(
     """``md_a`` registered on database ``md_a`` (through *url*, else straight to the line under test), with the
     record access ``md_account`` defined there only; the default connection on ``ns``/``db`` as root. Yields the
     variables of a record user to sign up. *reconnect* and *renew_access* are ``md_a``'s resilience settings
-    (v0.51.0)."""
+    (v0.52.0)."""
     await _reset_databases(define=True)
     async with _root("md_a") as root:
         await root.query(_RECORD_ACCESS, {})
@@ -2641,7 +2641,7 @@ async def _live_connections(
     """``md_a`` on database ``md_a`` (through *md_a_url*, else straight to the line under test), ``md_b`` and the
     default connection on database ``md_b``, all as root over WebSocket, with ``md_event`` and ``md_note`` defined in
     both databases (SurrealDB 3.x refuses to watch a missing table). Used with the ``unset_default`` fixture.
-    *reconnect* and *renew_access* are ``md_a``'s resilience settings (v0.51.0)."""
+    *reconnect* and *renew_access* are ``md_a``'s resilience settings (v0.52.0)."""
     await _reset_databases(define=True)
     for database in ("md_a", "md_b"):
         async with _root(database) as root:
@@ -5212,7 +5212,7 @@ class TestMultiDatabaseDocs:
                 "## Context Manager",
                 "## Connections and event loops",
                 "## 30. Multiple databases (`add_connection()`, `using()`)",
-                # v0.51.0
+                # v0.52.0
                 "## 42. Connection resilience (reconnect, token renewal, status and events)",
             ],
         )

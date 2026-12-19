@@ -247,7 +247,7 @@ def is_dead(client: Any) -> bool:
     """Whether *client*'s WebSocket has dropped, or the ORM retired it (v0.50.0: it refuses every request, and its
     reader is gone once it is closed). An HTTP client never is: it holds no socket.
 
-    A shared WebSocket client the SDK reconnects behind the manager's guard (v0.51.0) is dead only once it refuses
+    A shared WebSocket client the SDK reconnects behind the manager's guard (v0.52.0) is dead only once it refuses
     its requests (the SDK gave up, or the guard replaced it): while it reconnects, its requests wait.
     """
     if _client.is_retired(client):
@@ -744,7 +744,7 @@ class LiveStream:
         """Open the subscription. Calling it on a running stream is a no-op.
 
         :raises SurrealDbConnectionError: the connection was closed or lost before the server answered the
-            ``LIVE SELECT`` — or, the answer landing as it closed, before the stream could read it (v0.51.0): no
+            ``LIVE SELECT`` — or, the answer landing as it closed, before the stream could read it (v0.52.0): no
             subscription is left to read or kill.
         """
         if self._live_id is not None:
@@ -927,13 +927,13 @@ class LiveStream:
         The connection manager stamps each client with ``(fingerprint, replayable)`` whenever it
         sets the client's identity, the fingerprint covering what a connection is built from (url,
         namespace, database, user, and the stored token's identity: its claims, so a renewed token
-        or the same user signing in again is no change, v0.51.0). So: the client the stream started
+        or the same user signing in again is no change, v0.52.0). So: the client the stream started
         on must have been replayable, its fingerprint must still be the replay identity, and the new
         *client* must carry that same identity (``IdentityStamp.same_identity``). Settings changed
         and then restored count as no change. All of it is read on *manager*, the stream's
         connection (v0.29.0): its settings and session.
 
-        **The same client (v0.51.0, D19).** A shared client the SDK reconnects behind the manager's
+        **The same client (v0.52.0, D19).** A shared client the SDK reconnects behind the manager's
         guard comes back as the identity it had, or not at all: the guard fails closed otherwise.
         So a resubscription on the very client the stream last subscribed on, while that client
         still carries the very stamp the stream recorded (the whole :class:`IdentityStamp`, its

@@ -61,7 +61,7 @@ async def feed_client(
 ) -> AsyncIterator[Any]:
     """Connected client with ``Fed`` recreated as ``DEFINE TABLE Fed SCHEMALESS <definition>``.
 
-    *reconnect* and *renew_access* are the connection's resilience settings (v0.51.0); the drop tests pass ``False``
+    *reconnect* and *renew_access* are the connection's resilience settings (v0.52.0); the drop tests pass ``False``
     to pin the v0.50.x path (the ORM replaces a dropped client on the next call).
     """
     SurrealDBConnectionManager.set_connection(

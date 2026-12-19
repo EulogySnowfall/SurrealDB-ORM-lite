@@ -418,7 +418,7 @@ def multi_database_forms() -> None:
 
 
 def resilience_settings_forms() -> None:
-    """v0.51.0: ``reconnect=``/``renew_access=`` are keyword-only and typed; ``ConnectionConfig`` carries them."""
+    """v0.52.0: ``reconnect=``/``renew_access=`` are keyword-only and typed; ``ConnectionConfig`` carries them."""
     policy = ReconnectPolicy(attempts=None, delay=0.05, max_delay=0.2)
     assert_type(policy.attempts, int | None)
     assert_type(policy.delay, float)
@@ -890,7 +890,7 @@ async def live_uuid_forms() -> None:
 
 
 def connection_error_flags(error: SurrealDbConnectionError) -> tuple[bool, bool, AuthTokens | None]:
-    """v0.51.0: ``retryable``, ``may_have_run`` and ``tokens`` are declared on ``SurrealDbConnectionError``."""
+    """v0.52.0: ``retryable``, ``may_have_run`` and ``tokens`` are declared on ``SurrealDbConnectionError``."""
     assert_type(error.retryable, bool)
     assert_type(error.may_have_run, bool)
     assert_type(error.tokens, AuthTokens | None)
@@ -899,14 +899,14 @@ def connection_error_flags(error: SurrealDbConnectionError) -> tuple[bool, bool,
 
 
 def authentication_error_tokens(error: SurrealDbAuthenticationError) -> AuthTokens | None:
-    """v0.51.0: ``tokens`` is declared on ``SurrealDbAuthenticationError``."""
+    """v0.52.0: ``tokens`` is declared on ``SurrealDbAuthenticationError``."""
     assert_type(error.tokens, AuthTokens | None)
     tokens: AuthTokens | None = error.tokens
     return tokens
 
 
 def connection_status_and_events() -> Callable[[], None]:
-    """v0.51.0: ``get_status()`` answers a ``ConnectionStatus``; ``on()`` takes a ``ConnectionEvent`` and returns the
+    """v0.52.0: ``get_status()`` answers a ``ConnectionStatus``; ``on()`` takes a ``ConnectionEvent`` and returns the
     function that unregisters the listener."""
     assert_type(SurrealDBConnectionManager.get_status(), ConnectionStatus)
     status: ConnectionStatus = SurrealDBConnectionManager.get_status()
@@ -926,7 +926,7 @@ def connection_status_and_events() -> Callable[[], None]:
 
 
 async def auth_result_and_token_operations() -> None:
-    """v0.51.0: ``AuthResult`` unpacks and indexes as the full SurrealDB-ORM's ``(user, token)`` pair and reads its
+    """v0.52.0: ``AuthResult`` unpacks and indexes as the full SurrealDB-ORM's ``(user, token)`` pair and reads its
     tokens as properties; ``refresh_access_token()`` answers an ``AuthResult`` of the model; the manager's token
     operations."""
     user, token = await AuthenticatedUserMixin.signin(email="a@b.c", password="p")

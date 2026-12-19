@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.51.0] - 2026-11-30
+## [0.52.0] - 2026-12-19
 
 ### Added
 
@@ -60,7 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - No stored data changes. Upgrade guide and examples:
   [Connections, section 42](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)
-  and `examples/v0.51.0_connection_resilience.ipynb`.
+  and `examples/v0.52.0_connection_resilience.ipynb`.
 - SurrealDB 2.x has no refresh tokens: `refresh_tokens()` and `revoke_tokens()` raise `SurrealDbAuthenticationError`
   before anything is sent, and a refused stored session is forgotten. Status and events are WebSocket-only. On 2.x an
   interactive transaction is buffered, so a reconnect does not affect it; on 3.x and 4.x it fails before sending.

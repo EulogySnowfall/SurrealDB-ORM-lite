@@ -1,4 +1,4 @@
-"""Connection resilience (v0.51.0): the reconnect policy and the per-connection resilience settings.
+"""Connection resilience (v0.52.0): the reconnect policy and the per-connection resilience settings.
 
 Unit tests (no server): :class:`~surreal_orm_lite.ReconnectPolicy` and its conversion to the SDK's
 ``ReconnectOptions``, the ``reconnect=``/``renew_access=`` settings of ``set_connection()`` and ``add_connection()``,

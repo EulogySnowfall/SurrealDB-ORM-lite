@@ -10,7 +10,7 @@ between the ORM and the server on a random local port instead:
   :meth:`accept` lets them through again;
 * :attr:`log` (v0.50.0) holds, per connection it carried, the RPC requests the client sent — method and parameters,
   read off the WebSocket frames — so a test can see under which identity each connection worked; their request ids
-  too (v0.51.0), so a test can see that no request was sent twice.
+  too (v0.52.0), so a test can see that no request was sent twice.
 
 It runs on the test's own event loop, so it must be started and closed inside the test body.
 """

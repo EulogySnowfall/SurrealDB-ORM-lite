@@ -182,7 +182,7 @@ class _ManagerState:
 
     Taken and restored by :meth:`SurrealDBConnectionManager._enter_embedded_block` and
     :meth:`SurrealDBConnectionManager._exit_embedded_block`: the settings, the stored session, the event loops in
-    the lost-identity state and the embedded slot (an outer engine is detached for the block, not closed). v0.51.0
+    the lost-identity state and the embedded slot (an outer engine is detached for the block, not closed). v0.52.0
     adds the connection's reconnect policy and renewal setting.
     """
 
@@ -229,7 +229,7 @@ _STATE: Final[tuple[tuple[str, Callable[[], Any]], ...]] = (
     ("embedded_owner_secret", lambda: None),
     ("embedded_lock", threading.Lock),
     ("generation", lambda: 0),
-    # Connection resilience (v0.51.0)
+    # Connection resilience (v0.52.0)
     ("reconnect", lambda: True),
     ("renew_access", lambda: True),
     ("listeners", dict),
@@ -403,7 +403,7 @@ class SurrealDBConnectionManager:
     # * Each client carries a stamp ``(fingerprint, replayable)``, set whenever the manager sets
     #   its identity: opened (and replayed), signed in, authenticated, invalidated.
     #   ``replayable`` is False after ``store=False``: the client runs as someone a reconnect
-    #   will not restore. Since v0.51.0 the stamp is an ``IdentityStamp``, which also records
+    #   will not restore. Since v0.52.0 the stamp is an ``IdentityStamp``, which also records
     #   what the manager put on the client (``kind``) and a serial new at every stamp; the
     #   fingerprint hashes the stored token's identity key (its claims, not the token), so a
     #   renewed token of the same user is the same identity.
@@ -453,7 +453,7 @@ class SurrealDBConnectionManager:
     # opening, an open transaction and a change feed compare it with the one they started under.
     __generation: int = 0
 
-    # Connection resilience (v0.51.0). ``reconnect`` is ``True``, ``False`` or a ReconnectPolicy and ``renew_access`` a
+    # Connection resilience (v0.52.0). ``reconnect`` is ``True``, ``False`` or a ReconnectPolicy and ``renew_access`` a
     # bool, as given to set_connection()/add_connection() (get_config() returns them). The settings epoch is bumped by
     # set_connection() and by every setter (set_url … set_database), with or without their ``reconnect=True``: a
     # client records the epoch it was built under, so one built under older settings is not kept across a reconnect.
@@ -468,7 +468,7 @@ class SurrealDBConnectionManager:
     __renewing: Any = None
 
     #: How long :meth:`reconnect` (and every other replacement of a client: :meth:`invalidate`, an HTTP 401) keeps the
-    #: previous client for the requests still in progress on it before it is closed, in seconds (v0.51.0, the full
+    #: previous client for the requests still in progress on it before it is closed, in seconds (v0.52.0, the full
     #: SurrealDB-ORM's name and value).
     _reconnect_drain_timeout: ClassVar[float] = 30.0
 
@@ -577,7 +577,7 @@ class SurrealDBConnectionManager:
         *user* and *password* required for a server URL (ws, wss, http, https) and optional on the embedded engine
         (kept and never sent, as with :meth:`set_connection`); a URL the installed SDK refuses raises at once.
 
-        *reconnect* and *renew_access* (v0.51.0) are the connection's resilience settings, as for
+        *reconnect* and *renew_access* (v0.52.0) are the connection's resilience settings, as for
         :meth:`set_connection`; they count as settings: another policy or renewal setting is a change.
 
         Registering a name again with the **same** settings changes nothing. With **different** settings (any of the
@@ -760,19 +760,19 @@ class SurrealDBConnectionManager:
     @classmethod
     @_routed("current")
     def _resilience_settings(cls) -> tuple[bool | ReconnectPolicy, bool]:
-        """The connection's ``(reconnect, renew_access)`` (v0.51.0), as given to :meth:`set_connection`."""
+        """The connection's ``(reconnect, renew_access)`` (v0.52.0), as given to :meth:`set_connection`."""
         return (cls.__reconnect, cls.__renew_access)
 
     @classmethod
     @_routed("current")
     def _settings_epoch(cls) -> int:
-        """The connection's settings epoch (v0.51.0): bumped by :meth:`set_connection` and every setter."""
+        """The connection's settings epoch (v0.52.0): bumped by :meth:`set_connection` and every setter."""
         return cls.__settings_epoch
 
     @classmethod
     @_routed("current")
     def _bump_settings_epoch(cls) -> None:
-        """Mark the connection's settings as changed (v0.51.0): a client built before is not kept across a reconnect."""
+        """Mark the connection's settings as changed (v0.52.0): a client built before is not kept across a reconnect."""
         cls.__settings_epoch += 1
 
     @classmethod
@@ -847,10 +847,10 @@ class SurrealDBConnectionManager:
         :param password: That user's password (server URLs; ignored by the embedded engine).
         :param namespace: The namespace to use.
         :param database: The database to use.
-        :param reconnect: How a WebSocket connection reconnects after its socket drops (v0.51.0): ``True`` for the
+        :param reconnect: How a WebSocket connection reconnects after its socket drops (v0.52.0): ``True`` for the
             SDK's default policy (``ReconnectPolicy()``), a :class:`ReconnectPolicy` for that policy, ``False`` for the
             v0.50.x behaviour (the ORM replaces a dropped client at the next call). Ignored for HTTP and embedded URLs.
-        :param renew_access: Whether access is renewed (v0.51.0). ``True``: the SDK renews the configured identity
+        :param renew_access: Whether access is renewed (v0.52.0). ``True``: the SDK renews the configured identity
             before its token expires; the ORM renews the stored session with its refresh token when the server refuses
             its access token (SurrealDB 3.x); a request the server refused over HTTP with 401 is made once more, on a
             new client signed in afresh, or once the stored session is renewed (a 401 means nothing ran). ``False``:
@@ -996,7 +996,7 @@ class SurrealDBConnectionManager:
         Like every way the ORM gets a client, it marks the ORM writes in progress as having reached the database
         (``cache.reaching()``, issue #325).
 
-        SDK 3.0 (v0.50.0): a server client is built without query streaming (:func:`_new_sdk_client`). v0.51.0: a
+        SDK 3.0 (v0.50.0): a server client is built without query streaming (:func:`_new_sdk_client`). v0.52.0: a
         client signed in as the configured user is signed in by the SDK from the credentials it is built with
         (``auth=``, :func:`_configured_provider`) — WebSocket when it connects, HTTP before its first request — and
         renewed by it before its token expires (``renew_access``); the ORM never signs it in by hand. A shared
@@ -1054,7 +1054,7 @@ class SurrealDBConnectionManager:
             _decoding.install(client)
             guarded = None
             if shared:
-                # Before connect(): from its first event on, the guard follows the client's connection (v0.51.0).
+                # Before connect(): from its first event on, the guard follows the client's connection (v0.52.0).
                 # HTTP clients only keep their state.
                 guarded = _client.guard(client, sdk_reconnect=policy is not None, epoch=epoch, dropped=_DROPPED_TEXT, owner=cls)
                 tracked = _client.track(client, epoch=epoch, owner=cls, renew_access=renew_access, user=user)
@@ -1263,7 +1263,7 @@ class SurrealDBConnectionManager:
             mark_killed(key)
 
     # ------------------------------------------------------------------
-    # Status and events (v0.51.0)
+    # Status and events (v0.52.0)
     # ------------------------------------------------------------------
 
     @classmethod
@@ -1367,7 +1367,7 @@ class SurrealDBConnectionManager:
             cls._emit(cast(ConnectionEvent, event), *args)
 
     # ------------------------------------------------------------------
-    # The post-reconnect check of a shared WebSocket client (v0.51.0, _client.GuardOwner)
+    # The post-reconnect check of a shared WebSocket client (v0.52.0, _client.GuardOwner)
     # ------------------------------------------------------------------
 
     @classmethod
@@ -1617,7 +1617,7 @@ class SurrealDBConnectionManager:
         """The identity a connection built from these settings comes back as — hashed, so no
         credential is kept twice.
 
-        The stored *token* counts by its identity key (v0.51.0, :func:`~.resilience.identity_key`): a renewed token of
+        The stored *token* counts by its identity key (v0.52.0, :func:`~.resilience.identity_key`): a renewed token of
         the same user, access method, namespace and database is the same identity.
         """
         identity = None if not token else key_hash(identity_key(token))
@@ -1641,7 +1641,7 @@ class SurrealDBConnectionManager:
     ) -> Any:
         """Open, sign in, replay the session and cache a client for *loop*. Caller holds the lock.
 
-        :param replacing: the client this one replaces (v0.51.0). When the open fails, it stays cached and untouched
+        :param replacing: the client this one replaces (v0.52.0). When the open fails, it stays cached and untouched
             (nothing changed); by default, a client still cached for *loop* is dropped and retired on that failure.
             On success the new client is published in its place either way.
         """
@@ -1778,7 +1778,7 @@ class SurrealDBConnectionManager:
         without this a ``reconnect()`` would silently hand back the configured root identity
         — a privilege change nobody asked for, and one that fails open rather than closed.
 
-        With *renew* — the per-loop clients of a server URL only (v0.51.0) — a stored access token the server refuses
+        With *renew* — the per-loop clients of a server URL only (v0.52.0) — a stored access token the server refuses
         is renewed with the stored refresh token (``renew_access``, SurrealDB 3.x: :meth:`_renew_on_client`,
         single-flight across event loops) and the renewed one put on *client*, which then carries the stored session.
         The embedded engine never passes it: it keeps its v0.25.0 path, with no renewal.
@@ -2517,7 +2517,7 @@ class SurrealDBConnectionManager:
         (issue #278): "Transaction failed: the server refused statement 2 of 3: … (at line 1, column 7
         of the statement)" at a buffered commit, the embedded engine included.
 
-        A dropped WebSocket (v0.51.0): the server rolls an interactive transaction back with its connection. Once the
+        A dropped WebSocket (v0.52.0): the server rolls an interactive transaction back with its connection. Once the
         connection came back, every further operation of the transaction raises ``SurrealDbConnectionError``
         (``retryable=True``, ``may_have_run=False``) before anything is sent, and leaving the block commits nothing
         and sends no cancel: run the whole block again. A commit caught by the drop raises it with
@@ -2565,7 +2565,7 @@ class SurrealDBConnectionManager:
         tx._connection_name = cls._connection_name
         tx._connection_generation = generation
         if isinstance(tx, InteractiveTransaction):
-            # Open on its client until the block ends: a client the manager replaces is closed after it (v0.51.0).
+            # Open on its client until the block ends: a client the manager replaces is closed after it (v0.52.0).
             _client.open_transaction(client, tx)
 
         try:
@@ -2682,7 +2682,7 @@ class SurrealDBConnectionManager:
             request: dropping it logs the user out for good, with no error raised at the call
             site to warn you.
 
-        On a server URL (v0.51.0), the credentials are exchanged on a short-lived connection of
+        On a server URL (v0.52.0), the credentials are exchanged on a short-lived connection of
         their own (one more connection per call), then this event loop's shared connection is
         authenticated with the access token only: the refresh token is returned (and stored with
         *store*), never held by a shared connection. When the exchange succeeded but the shared
@@ -2759,7 +2759,7 @@ class SurrealDBConnectionManager:
         raises a :class:`ValueError` explaining what is missing, rather than a bare
         ``TypeError``. Both are required in practice.
 
-        On a server URL (v0.51.0), the signup runs on a short-lived connection as :meth:`signin`
+        On a server URL (v0.52.0), the signup runs on a short-lived connection as :meth:`signin`
         does. When the shared connection could not be authenticated afterwards, the record exists
         and the error carries its tokens on ``error.tokens``: resume with
         ``authenticate(error.tokens.access)``, not with another ``signup()``.
@@ -2800,7 +2800,7 @@ class SurrealDBConnectionManager:
     async def _signin_exchange(
         cls, client: Any, operation: str, exchange: Callable[[Any], Awaitable[Any]], *, store: bool
     ) -> AuthTokens:
-        """The server path of :meth:`signin` and :meth:`signup` (v0.51.0): exchange the credentials on a short-lived
+        """The server path of :meth:`signin` and :meth:`signup` (v0.52.0): exchange the credentials on a short-lived
         anonymous client of the same URL (:meth:`ephemeral_client`) with *exchange* (the SDK call, given that client),
         then put the identity on *client*, this loop's shared client, with its access token only.
 
@@ -2878,7 +2878,7 @@ class SurrealDBConnectionManager:
         ``"stored"`` when a session is stored and ``"configured"`` when none is. The stamp is an
         :class:`~.resilience.IdentityStamp` with a new serial.
 
-        A shared server client's state (``_client.note_identity``, v0.51.0) records the stamp and the identity the
+        A shared server client's state (``_client.note_identity``, v0.52.0) records the stamp and the identity the
         server must confirm for it: the configured user's name for ``"configured"``, else the hashed identity key of
         *access*, the token the manager just put on the client (the stored session's by default).
         """
@@ -2979,7 +2979,7 @@ class SurrealDBConnectionManager:
         the identity on such a signin, but code that must run on every supported line should
         not rely on that.
 
-        On a server URL (v0.51.0) this event loop's client is **replaced**: the previous one refuses every further
+        On a server URL (v0.52.0) this event loop's client is **replaced**: the previous one refuses every further
         request at once (``SurrealDbConnectionError``, not retryable; an interactive transaction open on it fails at
         its next statement, and its live queries end) and is closed once its requests in progress are done. The stored
         session is forgotten, and a new client is opened at the configured identity — signed in from the credentials
@@ -3020,7 +3020,7 @@ class SurrealDBConnectionManager:
     @classmethod
     @_routed("current")
     async def _invalidate_server_client(cls) -> None:
-        """The server half of :meth:`invalidate` (v0.51.0): replace this event loop's client with a new one at the
+        """The server half of :meth:`invalidate` (v0.52.0): replace this event loop's client with a new one at the
         configured identity, under the loop's open lock, so no other call publishes a client meanwhile."""
         _cache.reaching()
         loop = asyncio.get_running_loop()
@@ -3137,7 +3137,7 @@ class SurrealDBConnectionManager:
         return cls.__refresh_token
 
     # ------------------------------------------------------------------
-    # The stored session: one writer, one renewal (v0.51.0)
+    # The stored session: one writer, one renewal (v0.52.0)
     # ------------------------------------------------------------------
 
     @classmethod
@@ -3308,7 +3308,7 @@ class SurrealDBConnectionManager:
             flight.set_exception(interrupted)
 
     # ------------------------------------------------------------------
-    # Token operations (v0.51.0)
+    # Token operations (v0.52.0)
     # ------------------------------------------------------------------
 
     @classmethod
@@ -4181,7 +4181,7 @@ class SurrealDBConnectionManager:
         is not a refusal either: the live query died with the socket, so the call ends as it does
         on a dead client, and raises nothing.
 
-        With the SDK's reconnect on (v0.51.0), a KILL made while the shared client reconnects waits
+        With the SDK's reconnect on (v0.52.0), a KILL made while the shared client reconnects waits
         for it like any request; once it is back, the server no longer knows the uuid, so the call
         is the no-op above. A KILL caught by the drop never retires that client: the connection
         manager's guard decides what becomes of it.
@@ -4220,7 +4220,7 @@ class SurrealDBConnectionManager:
                     raise asyncio.CancelledError from exc  # the SDK raised over the caller's cancellation
                 if await cls._dropped_under_request(client, exc):
                     # The server never answered: the connection went down with the request in flight. A client the
-                    # SDK reconnects behind the guard is not retired (v0.51.0, D20): the guard owns its lifecycle.
+                    # SDK reconnects behind the guard is not retired (v0.52.0, D20): the guard owns its lifecycle.
                     if not _client.replays(client):
                         await _client.retire(client, _DROPPED_TEXT, retryable=True)
                 elif not cls._is_unknown_live_query(exc):
@@ -4265,7 +4265,7 @@ class SurrealDBConnectionManager:
         """
         Reconnect to the SurrealDB instance: a new client for this event loop, without a gap.
 
-        On a server URL (v0.51.0) a new client is opened, signed in as the configured user and given the stored
+        On a server URL (v0.52.0) a new client is opened, signed in as the configured user and given the stored
         session, then published in place of the previous one, so the next call uses it at once. The previous client
         is closed once idle: when the ORM requests in progress on it and the interactive transactions other tasks
         opened on it have ended, or after :attr:`_reconnect_drain_timeout` seconds (30), when what still runs is cut
@@ -4591,7 +4591,7 @@ class SurrealDBConnectionManager:
 
 def _check_resilience(reconnect: Any, renew_access: Any) -> None:
     """Refuse a *reconnect* that is not ``True``, ``False`` or a :class:`ReconnectPolicy`, and a *renew_access* that
-    is not a ``bool`` (v0.51.0), before anything is stored.
+    is not a ``bool`` (v0.52.0), before anything is stored.
 
     :raises TypeError: either has another type.
     """
@@ -4617,19 +4617,19 @@ _DROPPED_TEXT = (
     "This SurrealDB connection dropped; the ORM does not reopen it. Get a new client with "
     "SurrealDBConnectionManager.get_client()."
 )
-#: What the requests that waited for a reconnect raise when the server refused the stored session (v0.51.0).
+#: What the requests that waited for a reconnect raise when the server refused the stored session (v0.52.0).
 _STORED_REFUSED_TEXT = "The stored session was refused when the connection came back; it was forgotten. Sign in again."
-#: Why a shared HTTP client the server refused (401) refuses its requests once the manager replaced it (v0.51.0).
+#: Why a shared HTTP client the server refused (401) refuses its requests once the manager replaced it (v0.52.0).
 _REPLACED_TEXT = (
     "This SurrealDB connection was replaced after the server refused its credentials. "
     "Get a new client with SurrealDBConnectionManager.get_client()."
 )
-#: What the requests waiting for a replacement client get when the task opening it was cancelled (v0.51.0).
+#: What the requests waiting for a replacement client get when the task opening it was cancelled (v0.52.0).
 _REPLACEMENT_INTERRUPTED = "The replacement of a refused SurrealDB connection was interrupted; retry the request."
 
 
 def _dropped_error() -> SurrealDbConnectionError:
-    """The retryable drop error of a request that was not sent (v0.51.0)."""
+    """The retryable drop error of a request that was not sent (v0.52.0)."""
     error = SurrealDbConnectionError(_DROPPED_TEXT)
     error.retryable = True
     error.may_have_run = False
@@ -4725,7 +4725,7 @@ def _new_sdk_client(
     The embedded engine takes the URL only. A server client is built with:
 
     - the SDK's reconnect with *reconnect*'s options for a shared WebSocket client of a connection whose
-      ``reconnect`` is on (v0.51.0, behind the manager's guard), else ``reconnect=False``: the ORM replaces a dropped
+      ``reconnect`` is on (v0.52.0, behind the manager's guard), else ``reconnect=False``: the ORM replaces a dropped
       client itself and replays its session (v0.21.0).
     - ``streaming=False``: one buffered answer per request on every server line (2.x and 3.1 never stream).
     - ``renew_access=False``: the SDK never spends a refresh token the ORM stored (they are single use) — the
@@ -4734,7 +4734,7 @@ def _new_sdk_client(
       cut); a dead peer is still detected by the SDK's pings. HTTP keeps SDK 2.0's 30-second deadline per request
       (measured, SDK 2.0.0): ``_HTTP_TIMEOUT``.
 
-    A shared client of a connection (v0.51.0) is given *auth*, the configured user's credentials
+    A shared client of a connection (v0.52.0) is given *auth*, the configured user's credentials
     (:func:`_configured_provider`), and the connection's *renew_access*: the SDK signs it in and renews that identity.
     No shared client holds a refresh token (the sign-in exchange runs on a client of its own), so the SDK never spends
     the stored one. An anonymous client is built without *auth* and with ``renew_access=False``, as in v0.50.0.
@@ -4784,7 +4784,7 @@ def _reconnect_policy(setting: bool | ReconnectPolicy) -> ReconnectPolicy | None
 def _configured_provider(
     user: str, password: str, *, declines: Callable[[], bool] | None = None
 ) -> Callable[[], Awaitable[Any]]:
-    """The ``auth=`` of a shared client (v0.51.0): a coroutine function returning the configured user's sign-in
+    """The ``auth=`` of a shared client (v0.52.0): a coroutine function returning the configured user's sign-in
     credentials, which the SDK calls each time it signs the client in (when it connects, and to renew its token).
 
     A function rather than the credentials themselves, so that every sign-in is a fresh one. The closure is the one

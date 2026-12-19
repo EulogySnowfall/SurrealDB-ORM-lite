@@ -43,7 +43,7 @@ class SurrealDbConnectionError(SurrealORMError):
     Raised when the connection to SurrealDB cannot be established
     or when an existing connection is lost.
 
-    Attributes (v0.51.0, declared on the class; an instance sets its own value):
+    Attributes (v0.52.0, declared on the class; an instance sets its own value):
 
     - ``retryable`` — whether the same call may succeed if made again (``True`` by default): a lost or unreachable
       connection is, a deadline that passed, a refusal by the server or a deliberately closed client is not.
@@ -115,7 +115,7 @@ class SurrealDbAuthenticationError(SurrealDbError):
     Inherits from SurrealDbError, so existing ``except SurrealDbError`` handlers
     continue to catch it.
 
-    ``tokens`` (v0.51.0, declared on the class) is ``None``, except on the error of a ``signin()``/``signup()`` that
+    ``tokens`` (v0.52.0, declared on the class) is ``None``, except on the error of a ``signin()``/``signup()`` that
     obtained tokens but could not put them on the shared connection.
     """
 

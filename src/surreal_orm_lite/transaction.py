@@ -87,7 +87,7 @@ _NOT_EXECUTED_FILLER = "The query was not executed due to a failed transaction"
 #: name of that statement's error in parentheses (issue #278), e.g. ``(SurrealDbError)``.
 _CANCELLED_AFTER_FAILURE = "The transaction was cancelled: a statement in it failed; nothing was committed"
 
-#: The error every operation of an interactive transaction raises once its connection dropped (v0.51.0): the server
+#: The error every operation of an interactive transaction raises once its connection dropped (v0.52.0): the server
 #: rolled the transaction back with the connection, and knows it no more on the connection that came back.
 _DROPPED_DURING_TRANSACTION = (
     "The connection dropped during the transaction; the server rolled it back and nothing of it was committed. "
@@ -148,7 +148,7 @@ def _reraise(error: Exception, original: Exception) -> NoReturn:
 
 
 def _dropped_during_transaction() -> SurrealDbConnectionError:
-    """The error of an operation of an interactive transaction whose connection dropped (v0.51.0): retryable, and
+    """The error of an operation of an interactive transaction whose connection dropped (v0.52.0): retryable, and
     nothing of the operation was sent or ran."""
     error = SurrealDbConnectionError(_DROPPED_DURING_TRANSACTION)
     error.retryable = True
@@ -678,7 +678,7 @@ class InteractiveTransaction(Transaction):
     instead of committing it and raises :data:`_CANCELLED_AFTER_FAILURE`, so the transaction fails
     as a whole, as a buffered one does, even when the caller caught the statement's error.
 
-    Reconnects (v0.51.0): the server rolls a transaction back when its connection drops, and does not know it on the
+    Reconnects (v0.52.0): the server rolls a transaction back when its connection drops, and does not know it on the
     connection that comes back. Once the shared WebSocket client the transaction began on reconnected, every operation
     (a statement, a read, ``commit()``) raises :data:`_DROPPED_DURING_TRANSACTION` as a retryable
     ``SurrealDbConnectionError`` (``may_have_run=False``) before anything is sent, a statement the server answered

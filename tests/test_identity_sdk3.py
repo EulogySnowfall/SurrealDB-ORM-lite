@@ -9,7 +9,7 @@ the client: a ``get_client()`` result the application kept, an interactive trans
 stream started on it.
 
 v0.50.0 turned the SDK's token renewal off on the ORM's clients: the SDK would have spent the refresh token the ORM
-stored (they are single use). v0.51.0 signs the configured user in through the SDK (``auth=``) and lets it renew that
+stored (they are single use). v0.52.0 signs the configured user in through the SDK (``auth=``) and lets it renew that
 identity; no shared client holds a refresh token any more (the sign-in exchange), which the pins of the SDK's token
 handling below hold.
 
@@ -111,7 +111,7 @@ class TestSdkLayout:
         )
 
 
-#: What a pin of the SDK's token handling says when it fails (v0.51.0).
+#: What a pin of the SDK's token handling says when it fails (v0.52.0).
 _TOKEN_HANDLING_CHANGED = "SDK 3.x changed the reconnect or token handling: re-measure before upgrading"
 
 
@@ -131,7 +131,7 @@ def _ws_client(*, renew_access: bool) -> Any:
 
 
 class TestSdkTokenLayout:
-    """What the sign-in exchange (v0.51.0) relies on in the SDK: a token given to a client on its own leaves it no
+    """What the sign-in exchange (v0.52.0) relies on in the SDK: a token given to a client on its own leaves it no
     refresh token, and a client with none on a session the caller chose arms no renewal."""
 
     def test_a_websocket_token_given_alone_drops_the_refresh_token_of_another(self) -> None:
@@ -197,7 +197,7 @@ def _self_call_lines(klass: type, method: str) -> dict[str, list[int]]:
 
 
 class TestSdkProviderLayout:
-    """What the configured identity's sign-in through ``auth=`` (v0.51.0) relies on in the SDK: a token the ORM gives
+    """What the configured identity's sign-in through ``auth=`` (v0.52.0) relies on in the SDK: a token the ORM gives
     a client becomes the client's chosen identity only once the server accepted it, and an HTTP client's first
     request (the ORM's ``use()``) is the one that signs it in."""
 
@@ -244,7 +244,7 @@ _TOKEN_WRITERS = {"_note_tokens", "_note_authenticated", "_note_signed_out", "_n
 
 
 class TestSdkReconnectLayout:
-    """What the guard of a shared WebSocket client (v0.51.0) relies on in the SDK's reconnect: every request goes
+    """What the guard of a shared WebSocket client (v0.52.0) relies on in the SDK's reconnect: every request goes
     through ``connect()``, which waits for a reconnect in progress; the reader announces a drop before it stops; the
     replay never goes through ``connect()``; and every change of a session's token is announced."""
 

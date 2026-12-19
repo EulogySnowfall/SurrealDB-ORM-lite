@@ -16,7 +16,7 @@ client expression*:
 
 On such a receiver the ORM may only call the allow-listed session and transaction methods (``ALLOWED``); a data method
 (``DATA_METHODS``) belongs in ``_client``, and ``NEVER`` lists methods that act on SDK-registered state the ORM does not
-track. The token methods (``TOKEN_METHODS``: ``refresh``, ``revoke``, v0.51.0) form a restricted token allow-list,
+track. The token methods (``TOKEN_METHODS``: ``refresh``, ``revoke``, v0.52.0) form a restricted token allow-list,
 kept out of ``ALLOWED`` on purpose: the ORM calls them through ``_client.refresh()`` and ``_client.revoke()`` only, and
 those only from ``connection_manager.py`` (``TOKEN_CALLERS``), the one owner of the stored refresh token. Calls on other receivers are not inspected, so the ORM's own ``Model.merge()``, ``Model.patch()``,
 ``QuerySet.patch()``, ``obj.merge(tx=…)`` or ``variables.update(…)`` never trip it. A ``_client`` CRUD function is never
@@ -65,7 +65,7 @@ DATA_METHODS = frozenset(
 )
 #: SDK methods the ORM never calls: they act on SDK-registered state (sessions, lives) the ORM does not track.
 NEVER = frozenset({"reset", "attach", "detach", "new_session"})
-#: The restricted token allow-list (v0.51.0), never moved into ``ALLOWED``: these SDK methods are called through
+#: The restricted token allow-list (v0.52.0), never moved into ``ALLOWED``: these SDK methods are called through
 #: ``_client`` only, and the ``_client`` functions only from ``connection_manager.py`` (``TOKEN_CALLERS``), which spends
 #: and revokes the stored refresh token.
 TOKEN_METHODS = frozenset({"refresh", "revoke"})
@@ -106,10 +106,10 @@ FACTORIES = frozenset(
         "_open_embedded",
         "_connect_for_loop",
         "_replay_then_publish",
-        # v0.51.0: the client an HTTP request refused with 401 is made on once more.
+        # v0.52.0: the client an HTTP request refused with 401 is made on once more.
         "_http_refused",
         "_renew_refused",
-        # v0.51.0: reconnect() as in v0.50.x, for validate_connection() and the setters.
+        # v0.52.0: reconnect() as in v0.50.x, for validate_connection() and the setters.
         "_reconnect_now",
     }
 )

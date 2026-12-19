@@ -152,7 +152,7 @@ class AuthResult(Generic[_M]):
     repr, so the password field's stored hash is visible there. A hash is not a plaintext, but
     do not treat this repr as safe to publish wholesale.
 
-    ``token`` and ``refresh_token`` read ``tokens.access`` and ``tokens.refresh`` (v0.51.0, the full
+    ``token`` and ``refresh_token`` read ``tokens.access`` and ``tokens.refresh`` (v0.52.0, the full
     SurrealDB-ORM's names). The result is also **backward-compatible** with the full ORM's
     ``tuple[User, str]``: it unpacks, indexes and sizes as the pair ``(user, access token)``::
 
@@ -1211,7 +1211,7 @@ class AuthenticatedUserMixin:
     async def refresh_access_token(cls, refresh_token: str) -> "AuthResult[Self]":
         """Exchange a refresh token for a new access token and a new refresh token — **SurrealDB 3.x only**.
 
-        The full SurrealDB-ORM's name for :meth:`refresh` (v0.51.0)::
+        The full SurrealDB-ORM's name for :meth:`refresh` (v0.52.0)::
 
             result = await User.refresh_access_token(stored_refresh_token)
             result.token, result.refresh_token   # the new pair: persist the refresh token

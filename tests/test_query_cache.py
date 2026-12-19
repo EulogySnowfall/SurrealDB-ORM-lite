@@ -2832,7 +2832,7 @@ _CLASSIFIED: dict[type, dict[str, frozenset[str]]] = {
     },
     AuthenticatedUserMixin: {
         "invalidating writes": _INVALIDATING_WRITES[AuthenticatedUserMixin],
-        # v0.51.0: refresh_access_token() is refresh(), the full SurrealDB-ORM's name.
+        # v0.52.0: refresh_access_token() is refresh(), the full SurrealDB-ORM's name.
         "identity": frozenset({"signin", "authenticate", "refresh", "refresh_access_token"}),
     },
     QuerySet: {
@@ -2846,7 +2846,7 @@ _CLASSIFIED: dict[type, dict[str, frozenset[str]]] = {
     },
     SurrealDBConnectionManager: {
         "invalidating writes": _INVALIDATING_WRITES[SurrealDBConnectionManager],
-        # v0.51.0: refresh_tokens() and revoke_tokens() change the stored session, never a row.
+        # v0.52.0: refresh_tokens() and revoke_tokens() change the stored session, never a row.
         "identity": frozenset({"signin", "authenticate", "invalidate", "refresh_tokens", "revoke_tokens"}),
         "raw, refused or not cached": frozenset({"call_function"}),
         # v0.35.0: remove_analyzer() succeeds only when no index uses the analyzer, so no read changes.
@@ -3131,7 +3131,7 @@ class TestScopeE2E:
     async def test_every_identity_change_mints_a_new_scope(self, kind: str) -> None:
         """M1: root, ``signin(store=False)`` as ``a``, as ``b``, ``signin`` as ``a``, ``invalidate()`` — the same
         client reads other rows at each step, so each step has a scope of its own and retires the previous one.
-        ``invalidate()`` gives the event loop a new client (v0.51.0), whose scope is new too."""
+        ``invalidate()`` gives the event loop a new client (v0.52.0), whose scope is new too."""
 
         async def as_root() -> None:
             return None
@@ -3698,7 +3698,7 @@ class TestIdentityE2E:
             await read(["a1"], 0)
             await SurrealDBConnectionManager.invalidate()
             assert QueryCache.stats()["entries"] == 0
-            # v0.51.0: invalidate() gives the loop a new client; its requests are counted from here.
+            # v0.52.0: invalidate() gives the loop a new client; its requests are counted from here.
             counted[0] = _requests(monkeypatch, await SurrealDBConnectionManager.get_client())
             await read(["a1", "b1", "b2"], 1)
             await read(["a1", "b1", "b2"], 0)
@@ -3732,7 +3732,7 @@ async def _account_access(client: Any, wanted: bool = True) -> AsyncIterator[Non
     finally:
         if wanted:
             with contextlib.suppress(Exception):
-                # The loop's client now: invalidate() (v0.51.0) may have replaced *client*.
+                # The loop's client now: invalidate() (v0.52.0) may have replaced *client*.
                 current = await SurrealDBConnectionManager.get_client()
                 await asyncio.wait_for(current.query(f"REMOVE ACCESS {QcAccount.get_access_name()} ON DATABASE;"), 10)
 
@@ -3950,7 +3950,7 @@ class TestWriteInvalidationE2E:
             await case.write(client)
             assert QueryCache.get("user") is None
             current = await SurrealDBConnectionManager.get_client()
-            if current is not client:  # invalidate() (manager_signup) gives the loop a new client (v0.51.0)
+            if current is not client:  # invalidate() (manager_signup) gives the loop a new client (v0.52.0)
                 requests = _requests(monkeypatch, current)
             sent = requests()
             fresh = case.render(await case.read(True))

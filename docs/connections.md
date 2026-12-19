@@ -52,7 +52,7 @@ While it is configured, `close_connection()` closes that client only, not the lo
 
 ### The clients the ORM builds
 
-Since v0.50.0 the clients are the official SDK 3.0's. Since v0.51.0 a client the ORM shares (the per-loop client of
+Since v0.50.0 the clients are the official SDK 3.0's. Since v0.52.0 a client the ORM shares (the per-loop client of
 `get_client()`) is built with the connection's resilience settings ([section 42](#42-connection-resilience-reconnect-token-renewal-status-and-events)):
 the SDK reconnects a WebSocket with the connection's `ReconnectPolicy` (or not, with `reconnect=False`), and signs the
 configured user in itself from the credentials the ORM gives the client, renewing it before its token expires
@@ -75,7 +75,7 @@ client with `get_client()`).
 
 An HTTP answer is the server's answer: a status other than 408, 429, 502, 503 and 504 is not a lost connection, so
 `reconnect()` over HTTP raises `SurrealDbAuthenticationError` for it; those five statuses are retryable connection
-failures. Since v0.51.0 a 401 is made once more after a fresh sign-in or a renewal of the stored session, when the
+failures. Since v0.52.0 a 401 is made once more after a fresh sign-in or a renewal of the stored session, when the
 connection renews access ([section 42](#token-renewal)).
 
 ## 30. Multiple databases (`add_connection()`, `using()`)
@@ -344,7 +344,7 @@ views = await PageView.objects().count()                # 2
 
 ## 42. Connection resilience (reconnect, token renewal, status and events)
 
-Since v0.51.0 a connection rides out a dropped WebSocket and keeps its tokens valid on its own. With the defaults
+Since v0.52.0 a connection rides out a dropped WebSocket and keeps its tokens valid on its own. With the defaults
 nothing is needed:
 
 ```python
@@ -427,7 +427,7 @@ confirms that identity with the server before any request runs (one round trip p
 #### Raw identity calls on a `get_client()` client
 
 Identity changes made directly on the SDK client — `client.signin()`, `client.authenticate()`, the `token` setter —
-are not seen by the ORM ([realtime](realtime.md#surviving-a-dropped-connection)). Since v0.51.0 they also **do not
+are not seen by the ORM ([realtime](realtime.md#surviving-a-dropped-connection)). Since v0.52.0 they also **do not
 survive a reconnect**: the ORM puts back what it put on the client. A stored session is put back on the same client; a
 `store=False` identity is lost (the lost-identity state above); a client at the configured identity is replaced, and
 the requests that waited raise a retryable `SurrealDbConnectionError`. To change the connection's identity, use the

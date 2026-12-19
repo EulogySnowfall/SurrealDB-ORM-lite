@@ -486,7 +486,7 @@ class TestSetConnectionCredentials:
             await SurrealDBConnectionManager.unset_connection()
 
     def test_signature(self) -> None:
-        """D1: positional order unchanged; the four settings after the URL default to ``None``. v0.51.0 appends the
+        """D1: positional order unchanged; the four settings after the URL default to ``None``. v0.52.0 appends the
         keyword-only ``reconnect`` and ``renew_access``, both ``True`` by default."""
         parameters = inspect.signature(SurrealDBConnectionManager.set_connection).parameters
         assert list(parameters) == ["url", "user", "password", "namespace", "database", "reconnect", "renew_access"]
@@ -942,7 +942,7 @@ class TestSelectionResetE2E:
             assert await SurrealDBConnectionManager.get_client() is client
 
     async def test_a_refused_replay_is_never_renewed(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """v0.51.0 renews a refused stored session on a server URL's new client only: the embedded engine keeps its
+        """v0.52.0 renews a refused stored session on a server URL's new client only: the embedded engine keeps its
         v0.25.0 path (spec §5.6), even with a refresh token stored and a server that would renew it."""
         async with embedded() as client:
             renewals: list[Any] = []
@@ -2963,7 +2963,7 @@ class TestConcurrentBindEmbeddedE2E:
             with pytest.raises((SurrealDbConnectionError, SurrealDbAuthenticationError)) as caught:
                 await calls_by_method[method]()
             if method == "invalidate":
-                # v0.51.0: invalidate() on a server opens a new client; its failure is the cause (spec §5.6).
+                # v0.52.0: invalidate() on a server opens a new client; its failure is the cause (spec §5.6).
                 assert type(caught.value) is SurrealDbAuthenticationError
                 assert isinstance(caught.value.__cause__, SurrealDbConnectionError)
                 assert str(caught.value.__cause__) == "Can't connect to the database."

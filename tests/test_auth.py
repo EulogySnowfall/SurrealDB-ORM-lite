@@ -280,7 +280,7 @@ DEFINE ACCESS OVERWRITE {AUTH_ACCESS} ON DATABASE TYPE RECORD
 async def auth_client(*, permissions: str = SELF_READABLE, scheme: str = "ws", renew_access: bool = True) -> AsyncIterator[Any]:
     """Connected ORM client with a record-access method defined, removed again afterwards.
 
-    *renew_access* is the connection's renewal setting (v0.51.0); a test that pins the v0.50.x behaviour passes
+    *renew_access* is the connection's renewal setting (v0.52.0); a test that pins the v0.50.x behaviour passes
     ``False``.
 
     An async context manager rather than a pytest fixture: the SDK's WebSocket client is bound
@@ -606,7 +606,7 @@ class TestInvalidateE2E:
     async def test_leaves_the_connection_usable_at_the_configured_identity(self) -> None:
         """The SDK's ``invalidate()`` alone leaves the session anonymous, and every later ORM
         call on that shared client would fail. The ORM comes back at the configured identity, so "log out" does
-        not mean "break the connection": v0.51.0 gives this event loop a new client for it."""
+        not mean "break the connection": v0.52.0 gives this event loop a new client for it."""
         async with auth_client():
             await _signup(_unique_email())
 

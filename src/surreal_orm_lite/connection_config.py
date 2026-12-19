@@ -16,7 +16,7 @@ class ConnectionConfig:
     ``None`` (the embedded engine needs neither) but are never left out. The password is excluded from ``repr``;
     ``dataclasses.asdict()`` includes it — do not log that.
 
-    v0.51.0 appends ``reconnect`` (``True``, ``False`` or a :class:`ReconnectPolicy`) and ``renew_access``, as given to
+    v0.52.0 appends ``reconnect`` (``True``, ``False`` or a :class:`ReconnectPolicy`) and ``renew_access``, as given to
     ``set_connection()``/``add_connection()``; both default to ``True``, so every earlier construction still works.
 
     ::

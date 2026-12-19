@@ -2784,7 +2784,7 @@ class TestBodyRefusalInTransactionE2E:
         assert rows == []
 
 
-# ==================== Interactive transactions across a reconnect (v0.51.0, AC-12) ====================
+# ==================== Interactive transactions across a reconnect (v0.52.0, AC-12) ====================
 
 
 class _GuardedTxnClient(_FakeTxnClient):

@@ -106,7 +106,7 @@ class TestClientOptionsUnit:
 
         [(built, options)] = calls
         assert built == url
-        assert callable(options.pop("auth")), "v0.51.0: the configured user is signed in by the SDK"
+        assert callable(options.pop("auth")), "v0.52.0: the configured user is signed in by the SDK"
         assert options == {**_SERVER_OPTIONS, "timeout": None}
 
     @pytest.mark.asyncio
@@ -125,7 +125,7 @@ class TestClientOptionsUnit:
 
         [(built, options)] = calls
         assert built == url
-        assert callable(options.pop("auth")), "v0.51.0: the configured user is signed in by the SDK"
+        assert callable(options.pop("auth")), "v0.52.0: the configured user is signed in by the SDK"
         assert options == {**_SERVER_OPTIONS, "timeout": 30.0}
 
     @pytest.mark.asyncio
@@ -136,7 +136,7 @@ class TestClientOptionsUnit:
     async def test_by_default_a_shared_client_is_signed_in_and_renewed_by_the_sdk(
         self, monkeypatch: pytest.MonkeyPatch, url: str, timeout: float | None
     ) -> None:
-        """v0.51.0 (I2): the configured user signs in through ``auth=`` and its token is renewed; a WebSocket client
+        """v0.52.0 (I2): the configured user signs in through ``auth=`` and its token is renewed; a WebSocket client
         reconnects through the SDK with the default policy (an HTTP client holds no socket)."""
         calls = _spy_constructor(monkeypatch)
         SurrealDBConnectionManager.set_connection(url=url, user="root", password="root", namespace="ns", database="db")

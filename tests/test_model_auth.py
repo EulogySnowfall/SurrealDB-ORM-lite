@@ -760,7 +760,7 @@ class TestPublicExports:
 
 class TestAuthResultTupleCompat:
     """``AuthResult`` reads as the full SurrealDB-ORM's: ``token``/``refresh_token`` properties, and the
-    ``(user, access token)`` pair it unpacks and indexes as (v0.51.0)."""
+    ``(user, access token)`` pair it unpacks and indexes as (v0.52.0)."""
 
     @staticmethod
     def _result(refresh: str | None = "the-refresh-token") -> AuthResult[Any]:
@@ -822,7 +822,7 @@ class TestAuthResultTupleCompat:
 
 
 class TestRefreshAccessToken:
-    """``refresh_access_token()`` has the full SurrealDB-ORM's signature and is ``refresh()`` (v0.51.0)."""
+    """``refresh_access_token()`` has the full SurrealDB-ORM's signature and is ``refresh()`` (v0.52.0)."""
 
     def test_the_signature_is_the_full_orm_one(self) -> None:
         signature = inspect.signature(E2EUser.refresh_access_token)

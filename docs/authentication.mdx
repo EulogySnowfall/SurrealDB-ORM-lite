@@ -68,10 +68,10 @@ await SurrealDBConnectionManager.invalidate()   # back to the credentials of set
 
 The identity **survives reconnects**: `get_client()` replays the stored token, so a dropped
 connection or a new event loop comes back as the same user rather than silently reverting to
-the configured root identity. Since v0.51.0, after a reconnect the ORM confirms the connection's identity with the
+the configured root identity. Since v0.52.0, after a reconnect the ORM confirms the connection's identity with the
 server before any request runs ([connections](/connections#identity-across-a-reconnect)).
 
-On a server URL, `invalidate()` (v0.51.0) replaces this event loop's client with a new one at the configured identity:
+On a server URL, `invalidate()` (v0.52.0) replaces this event loop's client with a new one at the configured identity:
 the previous client refuses further requests (`SurrealDbConnectionError`, not retryable) and is closed once idle, and
 an interactive transaction open on it fails at its next statement. A failure to open the new client still raises
 `SurrealDbAuthenticationError`, with the connection error as its `__cause__`.
@@ -103,7 +103,7 @@ persist(tokens.refresh)   # REQUIRED — see below
 
 ### Who holds the refresh token
 
-Since v0.51.0 a manager `signin()` or `signup()` on a server URL — `store=True` or not, every credential shape —
+Since v0.52.0 a manager `signin()` or `signup()` on a server URL — `store=True` or not, every credential shape —
 exchanges the credentials on a short-lived connection of its own, then puts the identity on this event loop's shared
 connection with the access token only: one more connection per call. So the shared connection never holds a refresh
 token: it goes back to you, and to the stored session with `store=True`. If the exchange succeeded but the shared
@@ -269,13 +269,13 @@ class User(AuthenticatedUserMixin, BaseSurrealModel):
 result = await User.refresh(stored_refresh_token)
 persist(result.tokens.refresh)   # REQUIRED — refresh tokens rotate
 
-result = await User.refresh_access_token(stored_refresh_token)   # the full SurrealDB-ORM's name (v0.51.0)
+result = await User.refresh_access_token(stored_refresh_token)   # the full SurrealDB-ORM's name (v0.52.0)
 result.token, result.refresh_token                              # = result.tokens.access, result.tokens.refresh
 user, token = result                                            # unpacks as the full ORM's (user, access token)
 ```
 
 `refresh_access_token()` is `refresh()`, on a short-lived connection, with the same errors
-(`SurrealDbAuthenticationError`; the full ORM raises `SurrealDbError` or `DoesNotExist`). Since v0.51.0 an
+(`SurrealDbAuthenticationError`; the full ORM raises `SurrealDbError` or `DoesNotExist`). Since v0.52.0 an
 `AuthResult` also unpacks, indexes (`result[0]`, `result[1]`; any other index raises `IndexError`) and sizes as the
 pair `(user, access token)`, as in the full ORM. `list(result)` holds the access token in clear: do not log it
 (`repr(result)` still redacts).

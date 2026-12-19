@@ -1,4 +1,4 @@
-"""Connection resilience (v0.51.0): how a WebSocket connection reconnects after its socket drops.
+"""Connection resilience (v0.52.0): how a WebSocket connection reconnects after its socket drops.
 
 :class:`ReconnectPolicy` is the official SDK's ``ReconnectOptions`` under the ORM's names. It is given per connection,
 to :meth:`SurrealDBConnectionManager.set_connection` or :meth:`~SurrealDBConnectionManager.add_connection`

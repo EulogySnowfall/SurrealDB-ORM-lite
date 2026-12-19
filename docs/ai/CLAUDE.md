@@ -39,7 +39,7 @@ SurrealDBConnectionManager.set_connection(
   `close_all_connections()` (every client), or `async with SurrealDBConnectionManager():` around the work.
 - Several databases: `add_connection(name, url=…, …)`, a model's `SurrealConfigDict(connection=name)`, and
   `async with SurrealDBConnectionManager.using(name):` to redirect a block.
-- Since v0.51.0 a dropped WebSocket reconnects by default and waiting requests resume on the same client; one in
+- Since v0.52.0 a dropped WebSocket reconnects by default and waiting requests resume on the same client; one in
   flight at the drop raises a retryable `SurrealDbConnectionError` (check `may_have_run` before replaying a write).
   Persist renewed tokens from `on("auth", …)`; change identity with the manager's methods, never on `get_client()`
   ([connection resilience](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)).

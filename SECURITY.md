@@ -15,7 +15,7 @@ deprecated, and receives security fixes only.
 
 ## Connection resilience
 
-Since 0.51.0, a WebSocket connection reconnects through the official SDK. A request never runs under another identity
+Since 0.52.0, a WebSocket connection reconnects through the official SDK. A request never runs under another identity
 than the one the ORM put on the client: after a reconnect the ORM confirms the connection's identity with the server
 before any request runs, a stored session that was replaced or cleared meanwhile is never resumed, and an identity that
 cannot be confirmed is lost (`store=False`) or replaced. A request caught by a WebSocket drop on a `reconnect=False`
