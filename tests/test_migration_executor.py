@@ -3503,15 +3503,25 @@ def _ri_e_i2(name: str, describe: str, analyzer: str = "ri_an") -> str:
     )
 
 
+#: SurrealDB 4.1.0's refusal of an ``edgengram`` filter whose minimum exceeds its maximum, at ``DEFINE ANALYZER``.
+_EDGENGRAM_REFUSAL = "Invalid EDGENGRAM(10,2) filter: minimum gram length (10) cannot exceed maximum gram length (2)"
+
+
 class TestUnwritableAnalyzerE2E:
     """P3, M32 (AC-9 +): an analyzer defined by hand with ``edgengram(10,2)`` — stored by SurrealDB 3.3.4 and 2.7.0,
     refused by ``search.Analyzer`` — cannot be restored by phase A's compensation, so a migration redefining it is
     refused before any DDL (E-I2, its remedy included); redefined by hand in a form ``search.Analyzer`` accepts, the
-    same ``migrate()`` applies."""
+    same ``migrate()`` applies. SurrealDB 4.1.0 refuses that analyzer itself (capability probe: the ``DEFINE``), so no
+    such analyzer can be stored there and the case does not arise: the test checks the server's refusal, then skips."""
 
     async def test_refused_then_applied_once_redefined(self, tmp_path: Path) -> None:
         async with migration_database("ws") as client:
-            await _run(client, "DEFINE ANALYZER odd TOKENIZERS blank FILTERS edgengram(10,2);")
+            answer = await client.query_raw("DEFINE ANALYZER odd TOKENIZERS blank FILTERS edgengram(10,2);", {})
+            assert "error" not in answer, answer["error"]
+            [entry] = answer["result"]
+            if entry["status"] != "OK":
+                assert _EDGENGRAM_REFUSAL in entry["result"], entry
+                pytest.skip("the server refuses edgengram(10,2) itself (SurrealDB 4.1+): no such analyzer can exist")
             name = _write(tmp_path, "odd", [DefineAnalyzer("odd", tokenizers=["blank"], filters=["lowercase"])])
             executor = MigrationExecutor(tmp_path)
             before = await _ready(client, executor)

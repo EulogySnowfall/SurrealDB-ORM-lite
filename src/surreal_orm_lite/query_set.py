@@ -1867,11 +1867,21 @@ class QuerySet:
         - naming another table, as a ``NotFoundError``: the outer table's own, which reads as no rows. Once no
           ``LET`` reads the outer table, an error naming it is that.
 
+        SurrealDB 4.1's refusal of a KNN search without a vector index (:func:`subquery.knn_needs_an_index`), which
+        it also gives for a ``LET`` inside a block that writes (``UPDATE``/``DELETE``) whose table does not exist,
+        asks about each table of *subquery_tables* in turn (sorted): the first the server confirms missing raises
+        ``_MissingSubqueryTable``; when every one exists, the refusal is relayed.
+
         Raises:
             _MissingSubqueryTable: the server confirmed that a table of *subquery_tables* does not exist.
         """
         if not subquery_tables:
             return isinstance(exc, NotFoundError)
+        if _subquery.knn_needs_an_index(exc):
+            for probed in sorted(subquery_tables):
+                if await self._table_is_missing(probed):
+                    raise _subquery._MissingSubqueryTable(probed) from exc
+            return False
         table = _subquery.missing_table(exc)
         if table is None:
             return False
@@ -3535,7 +3545,7 @@ class QuerySet:
         ``search()`` (v0.35.0) is refused first, on its own: SurrealDB accepts a live query whose condition holds a
         full-text match and never notifies it; the refusal names the subquery form, which notifies. ``similar_to()``
         (v0.36.0) next, on its own too: SurrealDB accepts a live query whose condition holds a KNN operator and never
-        notifies it.
+        notifies it, and from 4.1.0 refuses it.
         """
         if self._search:
             raise SurrealDbError(_search.live_refused())

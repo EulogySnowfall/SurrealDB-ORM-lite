@@ -5,29 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.51.1] - 2026-12-19
-
-### Changed
-
-- The SurrealDB 4.x line is tested against v4.0.2 (was v4.0.1): `.surrealdb-version4x`, the CI matrix, the README, the
-  getting-started note and the compatibility guide follow the new pin
-  ([#475](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/475)).
-- Development dependencies: ruff 0.17.6 to 0.17.7 and nbconvert 7.17.2 to 7.18.0, which replaces bleach and tinycss2
-  with turbohtml ([#478](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/478),
-  [#479](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/479)).
+## [0.51.3] - 2026-12-19
 
 ### Fixed
 
 - The `Dependabot Auto-merge` workflow runs on `pull_request` instead of `pull_request_target`, which GitHub now blocks
   by default on public repositories: every run had ended in `startup_failure` since 2026-12-03, so no Dependabot pull
   request was tested, merged or versioned. It also stops with a clear error, leaving the Dependabot pull request open,
-  when the version bump pull request could not start CI.
+  when the version bump pull request could not start CI
+  ([#480](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/480)).
+
+### Changed
+
+- Development dependencies: mypy 2.4.1 to 2.5.0, ruff 0.17.6 to 0.17.7, and nbconvert 7.17.2 to 7.18.0, which replaces
+  bleach and tinycss2 with turbohtml ([#485](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/485),
+  [#479](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/pull/479)).
 
 ### Notes
 
-- No library code changes: the package behaves exactly as the previous release. The documentation tests read the
-  SurrealDB pins from the `.surrealdb-version*` files, so a pin bump synced by `scripts/sync_surrealdb_pins.py --fix`
-  no longer needs test edits ([#480](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/480)).
+- No library code changes: the package behaves exactly as 0.51.2. The documentation tests read the SurrealDB pins from
+  the `.surrealdb-version*` files, so a pin bump synced by `scripts/sync_surrealdb_pins.py --fix` no longer needs test
+  edits ([#480](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/480)).
+
+## [0.51.2] - 2026-12-19
+
+### Changed
+
+- The 4.x test line moved to SurrealDB 4.1.0 (`.surrealdb-version4x`, the CI matrix, the README and the compatibility
+  guide). The ORM supports the same server lines as before: 2.x, 3.x and 4.x.
+  ([#476](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/476))
+
+### Fixed
+
+- `bulk_update()`, `bulk_delete()` and `patch()` on a `similar_to()` queryset, or a write by filter whose `Subquery`
+  holds `similar_to()`, over a table that does not exist, write nothing on SurrealDB 4.1.0 instead of raising its
+  KNN-without-index `InternalError`, as on every other line. 4.1.0 gives that refusal for the `LET` of such a write's
+  block, before it looks for the table (reads are unchanged: the server says that the table does not exist, and the
+  ORM reads it as empty). The ORM no longer takes that refusal for a missing index there: it asks the server about
+  each subquery table in turn, and binds to an empty list only the one the server confirms missing; any other refusal
+  is relayed unchanged. ([#476](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/476))
+- `live()` and `watch()` over a `similar_to()` queryset keep refusing before any request, whose reason now says that
+  from SurrealDB 4.1.0 the server refuses that live query itself.
+
+### Notes
+
+- SurrealDB 4.1.0 differs from 4.0 in three places the ORM pins in its tests: a `WHERE` with a KNN operator in an
+  `UPDATE` or `DELETE` writes the nearest records instead of being refused; a live query on a materialized view
+  filtered on `id` notifies again, and its `watch()` envelopes carry the record id; a live query whose condition holds
+  a KNN operator is refused by the server. The [compatibility guide](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/compatibility.md)
+  and the view and search guides say so.
 
 ## [0.50.17] - 2026-12-19
 

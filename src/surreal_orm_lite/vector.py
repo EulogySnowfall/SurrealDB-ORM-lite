@@ -756,10 +756,11 @@ def time_travel_refused() -> str:
 
 
 def live_refused() -> str:
-    """The refusal of ``similar_to()`` in a live query's own condition (``live()``, ``watch()``)."""
+    """The refusal of ``similar_to()`` in a live query's own condition (``live()``, ``watch()``): SurrealDB before
+    4.1.0 accepts that ``LIVE SELECT`` and never notifies it, and 4.1.0 refuses it."""
     return (
         "A live query cannot honour similar_to(): SurrealDB accepts a LIVE SELECT whose condition holds a KNN operator "
-        "but never notifies it."
+        "but never notifies it, and from 4.1.0 refuses that live query."
     )
 
 
