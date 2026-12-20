@@ -58,6 +58,7 @@ guide says so and [Compatibility](compatibility.md) lists every difference. Comi
   - [Context Manager](connections.md#context-manager)
   - [Connections and event loops](connections.md#connections-and-event-loops)
   - [30. Multiple databases (`add_connection()`, `using()`)](connections.md#30-multiple-databases-add_connection-using)
+  - [42. Connection resilience (reconnect, token renewal, status and events)](connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)
 - **[Embedded engine](embedded.md)**
   - [26. Embedded engine and test fixtures](embedded.md#26-embedded-engine-and-test-fixtures)
 - **[Schema and DDL](schema.md)**
@@ -133,6 +134,7 @@ The guides keep the section numbers of the manual, so a reference such as "secti
 | [39. Migrations (`makemigrations()`, `MigrationExecutor`, operations)](migrations.md#39-migrations-makemigrations-migrationexecutor-operations)                                                         | Migrations                    |
 | [40. Command line (`surreal-orm-lite`)](cli.md#40-command-line-surreal-orm-lite)                                                                                                                        | Command line                  |
 | [41. Test data factories (`ModelFactory`, `Faker`) and the pytest plugin](testing.md#41-test-data-factories-modelfactory-faker-and-the-pytest-plugin)                                                   | Testing                       |
+| [42. Connection resilience (reconnect, token renewal, status and events)](connections.md#42-connection-resilience-reconnect-token-renewal-status-and-events)                                            | Connections                   |
 
 ## Other documents
 
@@ -182,14 +184,13 @@ The guides keep the section numbers of the manual, so a reference such as "secti
 | v0.39.0           | Tier 3 — Command line (`surreal-orm-lite`)           | ✅ Released |
 | v0.40.0           | Tier 3 — Test fixtures & factories                   | ✅ Released |
 | v0.50.0           | Official SDK 3.0 and SurrealDB 4.x                   | ✅ Released |
-| v0.51.0           | Connection resilience (reconnect, token renewal)     | 📋 Planned  |
-| v0.52.0           | Typed errors and per-statement results               | 📋 Planned  |
-| v0.53.0           | Sessions and transaction options                     | 📋 Planned  |
-| v0.54.0           | Streaming QuerySet iteration                         | 📋 Planned  |
-| v0.55.0           | New field types (sized numbers, calendar, regex)     | 📋 Planned  |
-| v0.56.0           | Schema evolution on 4.x (named types, row migration) | 📋 Planned  |
-| v0.57.0           | Files and buckets                                    | 📋 Planned  |
-| v0.58.0           | Server endpoints (DEFINE API, GraphQL) and export    | 📋 Planned  |
+| v0.52.0           | Connection resilience (reconnect, token renewal)     | ✅ Released |
+| v0.53.0           | Typed errors and per-statement results               | 📋 Planned  |
+| v0.54.0           | Sessions and transaction options                     | 📋 Planned  |
+| v0.55.0           | Streaming QuerySet iteration                         | 📋 Planned  |
+| v0.56.0           | New field types (sized numbers, calendar, regex)     | 📋 Planned  |
+| v0.57.0           | Schema evolution on 4.x (named types, row migration) | 📋 Planned  |
+| v0.58.0           | Files and buckets; server endpoints and export       | 📋 Planned  |
 | v0.59.0           | Beta Phase (API freeze, hardening)                   | 📋 Planned  |
 | v3.0.0            | Production / GA (aligned with SDK 3.0)               | 📋 Planned  |
 
