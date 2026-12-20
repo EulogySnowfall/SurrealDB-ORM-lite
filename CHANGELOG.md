@@ -23,9 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Notes
 
-- No library code changes: the package behaves exactly as 0.51.2. The documentation tests read the SurrealDB pins from
-  the `.surrealdb-version*` files, so a pin bump synced by `scripts/sync_surrealdb_pins.py --fix` no longer needs test
-  edits ([#480](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/480)).
+- No library code changes: the package behaves exactly as the previous release. The documentation tests read the
+  SurrealDB pins from the `.surrealdb-version*` files, so a pin bump synced by `scripts/sync_surrealdb_pins.py --fix` no
+  longer needs test edits ([#480](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/issues/480)).
 
 ## [0.51.2] - 2026-12-19
 
