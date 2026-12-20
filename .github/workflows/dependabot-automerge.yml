@@ -4,14 +4,15 @@
 
 name: Dependabot Auto-merge
 
+# pull_request, not pull_request_target: GitHub blocks pull_request_target on public repositories by default,
+# and every run ended in startup_failure from 2026-12-03 (#480).
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
+# Read-only by default: the test job installs and runs the updated dependencies. Only the automerge job writes.
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 env:
   SURREALDB_HOST: localhost
@@ -29,9 +30,12 @@ jobs:
     steps:
       - name: Check if Dependabot PR
         id: check
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
         run: |
           IS_DEPENDABOT="false"
-          if [[ "${{ github.actor }}" == "dependabot[bot]" ]]; then
+          if [[ "$PR_AUTHOR" == "dependabot[bot]" && "$ACTOR" == "dependabot[bot]" ]]; then
             IS_DEPENDABOT="true"
           fi
           echo "is-dependabot=$IS_DEPENDABOT" >> $GITHUB_OUTPUT
@@ -52,6 +56,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -144,14 +149,32 @@ jobs:
       needs.check-dependabot.outputs.is-dependabot == 'true' &&
       needs.test-dependabot.outputs.tests-passed == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
 
     steps:
+      # The version bump PR must start CI: its auto-merge waits on the strict CI Success check, and nothing is
+      # tagged or published without it. The workflow's default identity starts no workflow, so the release steps
+      # use the release identity only. A Dependabot run on pull_request sees it only when it is configured for
+      # Dependabot (#480): stop here, visibly, and leave the Dependabot PR open rather than merge it unversioned.
+      - name: Require the release identity
+        env:
+          RELEASE_IDENTITY: ${{ secrets.PAT_TOKEN }}
+        run: |
+          if [[ -z "$RELEASE_IDENTITY" ]]; then
+            echo "::error title=Version bump not configured::The release identity is not configured for Dependabot runs, so no version bump PR could start CI (#480). The Dependabot PR stays open."
+            exit 1
+          fi
+
+      # No credential is kept in .git/config: `uv lock` below may build an updated dependency's sdist. The
+      # repository is public, so fetching needs none; only the push of the version bump branch is authenticated.
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-          token: ${{ secrets.PAT_TOKEN }}
+          persist-credentials: false
 
       - name: Get Dependabot metadata
         id: dependabot-metadata
@@ -228,7 +251,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Create version bump PR
+      - name: Prepare version bump
         if: steps.wait-merge.outputs.merged == 'true'
         run: |
           NEW_VERSION="${{ steps.version.outputs.new-version }}"
@@ -236,7 +259,7 @@ jobs:
           BRANCH="chore/release-${NEW_TAG}"
           CURRENT_VERSION="${{ steps.version.outputs.current-version }}"
 
-          echo "Creating version bump PR: $CURRENT_VERSION -> $NEW_VERSION"
+          echo "Preparing version bump: $CURRENT_VERSION -> $NEW_VERSION"
 
           git checkout -b "$BRANCH"
 
@@ -251,7 +274,16 @@ jobs:
 
           git add pyproject.toml src/surreal_orm_lite/__init__.py tests/test_v050.py uv.lock
           git commit -m "chore(release): bump version to $NEW_VERSION"
-          git push origin "$BRANCH"
+
+      # The release identity is only in this step's environment, after the lockfile is built.
+      - name: Open version bump PR
+        if: steps.wait-merge.outputs.merged == 'true'
+        run: |
+          NEW_VERSION="${{ steps.version.outputs.new-version }}"
+          NEW_TAG="${{ steps.version.outputs.new-tag }}"
+          BRANCH="chore/release-${NEW_TAG}"
+
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH"
 
           gh pr create \
             --title "chore(release): bump version to $NEW_VERSION" \

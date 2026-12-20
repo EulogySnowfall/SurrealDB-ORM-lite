@@ -47,6 +47,19 @@ AI_GUIDE = DOCS / "ai" / "CLAUDE.md"
 LLMS_TXT = ROOT / "llms.txt"
 
 
+def _pin(name: str) -> str:
+    """The SurrealDB version a pin file of the repository root names (``.surrealdb-version``, ``…2x``, ``…4x``).
+
+    The README and compatibility checks read the pins rather than repeat them, so a pin bump synced by
+    ``scripts/sync_surrealdb_pins.py --fix`` (the monitors' pull requests) needs no test edit.
+    """
+    return (ROOT / name).read_text(encoding="utf-8").strip()
+
+
+#: The tested lines, oldest first: 2.x, 3.x (the primary pin) and 4.x.
+PIN_2X, PIN_3X, PIN_4X = _pin(".surrealdb-version2x"), _pin(".surrealdb-version"), _pin(".surrealdb-version4x")
+
+
 def _markdown_files() -> list[Path]:
     return sorted(DOCS.rglob("*.md"))
 
@@ -268,7 +281,8 @@ class TestV050Readme:
         assert "SDK 3.0" in paragraph, paragraph
 
     def test_tested_versions_sentence(self) -> None:
-        assert "It is tested against SurrealDB **v2.7.0**, **v3.3.5** and **v4.1.0**" in _normalised(readme())
+        sentence = f"It is tested against SurrealDB **v{PIN_2X}**, **v{PIN_3X}** and **v{PIN_4X}**"
+        assert sentence in _normalised(readme())
 
     def test_no_sdk_2_mention_left(self) -> None:
         text = readme()
@@ -280,7 +294,7 @@ class TestV050Readme:
     def test_badges(self) -> None:
         text = readme()
         assert "![SDK](https://img.shields.io/badge/SDK-Official%203.0-green)" in text
-        assert "badge/SurrealDB-2.7.0%20%7C%203.3.5%20%7C%204.1.0-purple" in text
+        assert f"badge/SurrealDB-{PIN_2X}%20%7C%20{PIN_3X}%20%7C%20{PIN_4X}-purple" in text
 
     def test_requirements_table(self) -> None:
         rows = {cells[0]: cells[1] for _, cells in _table_rows(doc_part_of("## Installation", readme()), "Dependency")}
@@ -321,7 +335,7 @@ class TestV050Guides:
     def test_compatibility_tested_versions(self) -> None:
         rows = [cells for _, cells in _table_rows(guide("compatibility.md"), "SurrealDB Version")]
         tested = [cells[0] for cells in rows if cells[2] == "✅ Tested" and cells[1] == "3.0"]
-        assert tested == ["4.1.0", "3.3.5", "2.7.0"], rows
+        assert tested == [PIN_4X, PIN_3X, PIN_2X], rows
 
     @pytest.mark.parametrize("name", [_MIGRATION_NOTE, "compatibility.md", "migrations.md"])
     def test_p5_wording(self, name: str) -> None:
