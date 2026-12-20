@@ -3901,7 +3901,7 @@ class TestRoadmapTableDdl:
                 ["v0.34.0 – v0.40.0", "Tier 3 — Advanced (DDL/search/migrations/CLI), 7 minors", "Planned"],
                 ["v0.41.0", "Beta Phase (API freeze, hardening)", "Planned"],
             ], overview
-        # v0.50.0 (C2): the SDK 3.0 epics v0.51.0–v0.58.0 come before the Beta, now v0.59.0, and GA is v3.0.0.
+        # v0.50.0 (C2): the SDK 3.0 epics v0.52.0–v0.58.0 come before the Beta, now v0.59.0, and GA is v3.0.0.
         beta = _normalised(_subsection("### Version 0.59.0 — Beta Phase (API freeze)", roadmap))
         assert "no regression since v0.58.0" in beta, beta
         ga = _normalised(_subsection("### Version 3.0.0 — Production / GA", roadmap))

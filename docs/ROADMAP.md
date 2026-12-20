@@ -11,57 +11,56 @@
 
 ## Overview
 
-| Version           | Theme                                               | Status  |
-| ----------------- | --------------------------------------------------- | ------- |
-| v0.2.x            | Core ORM (CRUD, QuerySet, Filters)                  | Done    |
-| v0.3.0            | Aggregations & Utilities                            | Done    |
-| v0.4.0            | Model Signals                                       | Done    |
-| v0.5.0            | Bulk Operations & Q Objects                         | Done    |
-| v0.6.0            | Relations & Graph                                   | Done    |
-| v0.7.0            | SDK 2.0 / SurrealDB 3.x migration                   | Done    |
-| v0.8.0            | Transactions ORM (core, `tx=`)                      | Done    |
-| v0.9.0            | Transactions ORM (QuerySet) + interactive (3.x)     | Done    |
-| v0.10.0 – v0.12.0 | Tier 1 — Core write-path (upsert, patch, retry)     | Done    |
-| v0.13.0           | Tier 1 — SurrealFunc & server-side values           | Done    |
-| v0.14.0           | Tier 1 — Computed Fields                            | Done    |
-| v0.15.0           | Tier 1 — `call_function()` (custom `fn::`)          | Done    |
-| v0.16.0           | Tier 1 — Connection-level auth (JWT / record users) | Done    |
-| v0.17.0           | Tier 1 — Model auth (`AuthenticatedUserMixin`)      | Done    |
-| v0.18.0           | Tier 1 — Field aliases & DX                         | Done    |
-| v0.19.0           | Tier 1 — Live queries (base), raw notifications     | Done    |
-| v0.20.0           | Tier 1 — Typed live queries (`LiveModelStream`)     | Done    |
-| v0.21.0           | Tier 1 — Auto-resubscribe & change feeds (cursor)   | Done    |
-| v0.22.0           | Tier 1 — Core (native typed relations)              | Done    |
-| v0.23.0           | Tier 2 — Rich field types                           | Done    |
-| v0.24.0           | Tier 2 — Geospatial fields                          | Done    |
-| v0.25.0           | Tier 2 — Embedded test engine                       | Done    |
-| v0.26.0           | Tier 2 — Time travel (versioned storage)            | Done    |
-| v0.27.0           | Tier 2 — Subqueries                                 | Done    |
-| v0.28.0           | Tier 2 — Query cache                                | Done    |
-| v0.29.0           | Tier 2 — Multi-database                             | Done    |
-| v0.30.0           | Tier 3 — Schema introspection                       | Done    |
-| v0.31.0           | Tier 3 — Server-side events & DDL helpers           | Done    |
-| v0.32.0           | Tier 3 — Materialized views                         | Done    |
-| v0.33.0           | Tier 3 — `TYPE RELATION` enforcement                | Done    |
-| v0.34.0           | Tier 3 — Model table DDL                            | Done    |
-| v0.35.0           | Tier 3 — Full-text search                           | Done    |
-| v0.36.0           | Tier 3 — Vector search                              | Done    |
-| v0.37.0           | Tier 3 — Hybrid search                              | Done    |
-| v0.38.0           | Tier 3 — Migration system                           | Done    |
-| v0.39.0           | Tier 3 — Command line (`surreal-orm-lite`)          | Done    |
-| v0.40.0           | Tier 3 — Test fixtures & factories                  | Done    |
-| v0.50.0           | Official SDK 3.0 and SurrealDB 4.x                  | Done    |
-| v0.51.0           | SDK 3.0 — Connection resilience ³                   | Done    |
-| v0.52.0           | SDK 3.0 — Typed errors, per-statement results ³     | Planned |
-| v0.53.0           | SDK 3.0 — Sessions and transaction options ³        | Planned |
-| v0.54.0           | SDK 3.0 — Streaming QuerySet iteration ³            | Planned |
-| v0.55.0           | SDK 3.0 — New field types ³                         | Planned |
-| v0.56.0           | SDK 3.0 — Schema evolution on 4.x ³                 | Planned |
-| v0.57.0           | SDK 3.0 — Files and buckets ³                       | Planned |
-| v0.58.0           | SDK 3.0 — Server endpoints, export/import ³         | Planned |
-| v0.59.0           | Beta Phase (API freeze, hardening)                  | Planned |
-| v3.0.0            | Production / GA (aligned with SDK 3.0)              | Planned |
-| v3.1.0+           | Future (post-GA)                                    | Future  |
+| Version           | Theme                                                          | Status  |
+| ----------------- | -------------------------------------------------------------- | ------- |
+| v0.2.x            | Core ORM (CRUD, QuerySet, Filters)                             | Done    |
+| v0.3.0            | Aggregations & Utilities                                       | Done    |
+| v0.4.0            | Model Signals                                                  | Done    |
+| v0.5.0            | Bulk Operations & Q Objects                                    | Done    |
+| v0.6.0            | Relations & Graph                                              | Done    |
+| v0.7.0            | SDK 2.0 / SurrealDB 3.x migration                              | Done    |
+| v0.8.0            | Transactions ORM (core, `tx=`)                                 | Done    |
+| v0.9.0            | Transactions ORM (QuerySet) + interactive (3.x)                | Done    |
+| v0.10.0 – v0.12.0 | Tier 1 — Core write-path (upsert, patch, retry)                | Done    |
+| v0.13.0           | Tier 1 — SurrealFunc & server-side values                      | Done    |
+| v0.14.0           | Tier 1 — Computed Fields                                       | Done    |
+| v0.15.0           | Tier 1 — `call_function()` (custom `fn::`)                     | Done    |
+| v0.16.0           | Tier 1 — Connection-level auth (JWT / record users)            | Done    |
+| v0.17.0           | Tier 1 — Model auth (`AuthenticatedUserMixin`)                 | Done    |
+| v0.18.0           | Tier 1 — Field aliases & DX                                    | Done    |
+| v0.19.0           | Tier 1 — Live queries (base), raw notifications                | Done    |
+| v0.20.0           | Tier 1 — Typed live queries (`LiveModelStream`)                | Done    |
+| v0.21.0           | Tier 1 — Auto-resubscribe & change feeds (cursor)              | Done    |
+| v0.22.0           | Tier 1 — Core (native typed relations)                         | Done    |
+| v0.23.0           | Tier 2 — Rich field types                                      | Done    |
+| v0.24.0           | Tier 2 — Geospatial fields                                     | Done    |
+| v0.25.0           | Tier 2 — Embedded test engine                                  | Done    |
+| v0.26.0           | Tier 2 — Time travel (versioned storage)                       | Done    |
+| v0.27.0           | Tier 2 — Subqueries                                            | Done    |
+| v0.28.0           | Tier 2 — Query cache                                           | Done    |
+| v0.29.0           | Tier 2 — Multi-database                                        | Done    |
+| v0.30.0           | Tier 3 — Schema introspection                                  | Done    |
+| v0.31.0           | Tier 3 — Server-side events & DDL helpers                      | Done    |
+| v0.32.0           | Tier 3 — Materialized views                                    | Done    |
+| v0.33.0           | Tier 3 — `TYPE RELATION` enforcement                           | Done    |
+| v0.34.0           | Tier 3 — Model table DDL                                       | Done    |
+| v0.35.0           | Tier 3 — Full-text search                                      | Done    |
+| v0.36.0           | Tier 3 — Vector search                                         | Done    |
+| v0.37.0           | Tier 3 — Hybrid search                                         | Done    |
+| v0.38.0           | Tier 3 — Migration system                                      | Done    |
+| v0.39.0           | Tier 3 — Command line (`surreal-orm-lite`)                     | Done    |
+| v0.40.0           | Tier 3 — Test fixtures & factories                             | Done    |
+| v0.50.0           | Official SDK 3.0 and SurrealDB 4.x                             | Done    |
+| v0.52.0           | SDK 3.0 — Connection resilience ³                              | Done    |
+| v0.53.0           | SDK 3.0 — Typed errors, per-statement results ³                | Planned |
+| v0.54.0           | SDK 3.0 — Sessions and transaction options ³                   | Planned |
+| v0.55.0           | SDK 3.0 — Streaming QuerySet iteration ³                       | Planned |
+| v0.56.0           | SDK 3.0 — New field types ³                                    | Planned |
+| v0.57.0           | SDK 3.0 — Schema evolution on 4.x ³                            | Planned |
+| v0.58.0           | SDK 3.0 — Files and buckets; server endpoints, export/import ³ | Planned |
+| v0.59.0           | Beta Phase (API freeze, hardening)                             | Planned |
+| v3.0.0            | Production / GA (aligned with SDK 3.0)                         | Planned |
+| v3.1.0+           | Future (post-GA)                                               | Future  |
 
 > **Versioning note**: the ORM's minor series follows the official SDK's major — `0.40.x` is the
 > SDK 2.0 line (deprecated, security fixes only), `0.50.x` and later the SDK 3.0 line — and the
@@ -69,10 +68,11 @@
 > it. The GA is numbered **v3.0.0** to mirror the official SurrealDB SDK 3.0; the `1.x` and `2.x`
 > lines are intentionally skipped, and the Future track lives on `3.x`.
 
-³ The eight SDK 3.0 feature epics, one release each: v0.51.0 #422 (native reconnect and token
-renewal), v0.52.0 #423, v0.53.0 #424, v0.54.0 #425, v0.55.0 #426 (sized numbers, calendar kinds,
-bigdecimal, regex), v0.56.0 #427 (named types and record migrations, `MigrateRows`), v0.57.0 #428,
-v0.58.0 #429 (`DEFINE API`, GraphQL, GQL). The Beta is #419.
+³ The eight SDK 3.0 feature epics, in seven releases: v0.52.0 #422 (native reconnect and token
+renewal), v0.53.0 #423, v0.54.0 #424, v0.55.0 #425, v0.56.0 #426 (sized numbers, calendar kinds,
+bigdecimal, regex), v0.57.0 #427 (named types and record migrations, `MigrateRows`), v0.58.0 #428
+and #429 (`DEFINE API`, GraphQL, GQL). The 0.51.x numbers went to maintenance releases. The Beta is
+#419.
 
 ---
 
@@ -147,7 +147,7 @@ the bare form `fn::name($args);` — never `RETURN fn::name(…)`, which silentl
 
 > Note: the official SDK 3.0 is still single-connection; a true connection pool is a future
 > _tentative_ (client-side pool of official connections), not an SDK-native primitive. Its native
-> reconnection and token renewal are adopted since v0.51.0 (#422).
+> reconnection and token renewal are adopted since v0.52.0 (#422).
 
 ---
 
@@ -196,11 +196,11 @@ the bare form `fn::name($args);` — never `RETURN fn::name(…)`, which silentl
 | Migrations & CLI                                                                                                  | yes                                    | ✅ v0.38.0 (migrations), ✅ v0.39.0 (CLI)                                           |
 | Test fixtures & factories                                                                                         | yes                                    | ✅ v0.25.0 + ✅ v0.40.0                                                             |
 | QueryLogger / profiling                                                                                           | yes                                    | v0.59.0                                                                             |
-| Auto-reconnect (WebSocket)                                                                                        | yes (its SDK, not configurable)        | ✅ v0.51.0 (`ReconnectPolicy`, `reconnect=`)                                        |
-| `refresh_access_token()`                                                                                          | yes (`SurrealDbError`, `DoesNotExist`) | ✅ v0.51.0 (`SurrealDbAuthenticationError`)                                         |
-| `AuthResult` as `(user, token)`                                                                                   | yes                                    | ✅ v0.51.0                                                                          |
-| Status, events, token operations (`get_status()`, `on()`, `refresh_tokens()`, `revoke_tokens()`, `renew_access=`) | no                                     | ✅ v0.51.0                                                                          |
-| `may_have_run`, `error.tokens`                                                                                    | no                                     | ✅ v0.51.0                                                                          |
+| Auto-reconnect (WebSocket)                                                                                        | yes (its SDK, not configurable)        | ✅ v0.52.0 (`ReconnectPolicy`, `reconnect=`)                                        |
+| `refresh_access_token()`                                                                                          | yes (`SurrealDbError`, `DoesNotExist`) | ✅ v0.52.0 (`SurrealDbAuthenticationError`)                                         |
+| `AuthResult` as `(user, token)`                                                                                   | yes                                    | ✅ v0.52.0                                                                          |
+| Status, events, token operations (`get_status()`, `on()`, `refresh_tokens()`, `revoke_tokens()`, `renew_access=`) | no                                     | ✅ v0.52.0                                                                          |
+| `may_have_run`, `error.tokens`                                                                                    | no                                     | ✅ v0.52.0                                                                          |
 | `reconnect()` and live streams                                                                                    | resubscribed                           | ended (v0.21.0)                                                                     |
 | Raw identity calls on a `get_client()` client, across a reconnect                                                 | replayed by its SDK                    | not kept (stored identity put back, `store=False` lost, configured client replaced) |
 | Custom SDK (`surreal_sdk`)                                                                                        | yes                                    | never                                                                               |
@@ -1007,13 +1007,13 @@ jitter=True)`: async decorator that re-runs a function on a retryable transactio
 - `raw_query()` / `QuerySet.query()` return the rows of every statement (full-ORM parity);
   `first()` returns the smallest matching id on 3.x and 4.x (`ORDER BY id`)
 - Retired clients refuse their next request instead of reconnecting anonymously; the ORM keeps
-  its own reconnection and token handling (the SDK's are adopted in v0.51.0, #422)
+  its own reconnection and token handling (the SDK's are adopted in v0.52.0, #422)
 - Migrations raise `FieldChangeRefusedError` for a field change SurrealDB 4.x refuses on a
-  populated `SCHEMAFULL` table, with `RawSQL` replacements; `MigrateRows` is v0.56.0 (#427)
+  populated `SCHEMAFULL` table, with `RawSQL` replacements; `MigrateRows` is v0.57.0 (#427)
 - The SDK 2.0 line `0.40.x` is deprecated (security fixes only):
   `pip install "surreal-orm-lite<0.50"` stays on it. Migration note: `docs/migrating-to-0.50.md`
 
-### Version 0.51.0 — Connection resilience (native reconnect and token renewal)
+### Version 0.52.0 — Connection resilience (native reconnect and token renewal)
 
 - A dropped WebSocket reconnects through the official SDK (`ReconnectPolicy`, `reconnect=`): the requests made during
   the outage wait and run on the same client; a request in flight at the drop raises with `may_have_run=True`
@@ -1200,15 +1200,15 @@ jitter=True)`: async decorator that re-runs a function on a retryable transactio
 
 > Still official-SDK only; also absorbs spillover from the heavy core themes.
 
-| Version    | Theme                                                                | SDK 2.0 realization                |
-| ---------- | -------------------------------------------------------------------- | ---------------------------------- |
+| Version    | Theme                                                                | SDK 2.0 realization               |
+| ---------- | -------------------------------------------------------------------- | --------------------------------- |
 | ✅ v0.23.0 | Rich field types: `Datetime`, `Duration`, `Decimal`, `Range`, `Uuid` | typed Pydantic ↔ native SDK types |
-| ✅ v0.24.0 | Geospatial fields: `Geometry` + `nearby()` / distance                | native `Geometry` + `geo::*`       |
-| ✅ v0.25.0 | Embedded test engine: `mem://` / `surrealkv://` + base fixtures ¹    | SDK embedded connection            |
-| ✅ v0.26.0 | Versioned storage / time-travel: `surrealkv+versioned://` ²          | embedded versioned engine          |
-| ✅ v0.27.0 | Subqueries (nested QuerySets in `filter`/`in`)                       | nested `SELECT` via `query()`      |
-| ✅ v0.28.0 | Query cache (TTL + invalidation), client-side                        | client cache                       |
-| ✅ v0.29.0 | Multi-database: named connection registry                            | N × `AsyncSurreal` instances       |
+| ✅ v0.24.0 | Geospatial fields: `Geometry` + `nearby()` / distance                | native `Geometry` + `geo::*`      |
+| ✅ v0.25.0 | Embedded test engine: `mem://` / `surrealkv://` + base fixtures ¹    | SDK embedded connection           |
+| ✅ v0.26.0 | Versioned storage / time-travel: `surrealkv+versioned://` ²          | embedded versioned engine         |
+| ✅ v0.27.0 | Subqueries (nested QuerySets in `filter`/`in`)                       | nested `SELECT` via `query()`     |
+| ✅ v0.28.0 | Query cache (TTL + invalidation), client-side                        | client cache                      |
+| ✅ v0.29.0 | Multi-database: named connection registry                            | N × `AsyncSurreal` instances      |
 
 ¹ The embedded engine shipped in the SDK 2.0.0 base wheel (engine core 2.3.10); with SDK 3.0
 (v0.50.0) it is the `surrealdb[embedded]` extra, a SurrealDB 4.0 core.
@@ -1251,20 +1251,20 @@ jitter=True)`: async decorator that re-runs a function on a retryable transactio
 
 ---
 
-## Planned — SDK 3.0 features (v0.51.0 – v0.58.0)
+## Planned — SDK 3.0 features (v0.52.0 – v0.58.0)
 
-One release per feature epic of the official SDK 3.0, in this order, before the Beta freeze:
+One release per feature epic of the official SDK 3.0 (the last one carries two), in this order, before the Beta
+freeze:
 
-| Version    | Theme                                                              | Epic |
-| ---------- | ------------------------------------------------------------------ | ---- |
-| ✅ v0.51.0 | Connection resilience (native reconnect and token renewal)         | #422 |
-| v0.52.0    | Typed errors and per-statement results                             | #423 |
-| v0.53.0    | Sessions and transaction options                                   | #424 |
-| v0.54.0    | Streaming QuerySet iteration                                       | #425 |
-| v0.55.0    | New field types (sized numbers, calendar kinds, bigdecimal, regex) | #426 |
-| v0.56.0    | Schema evolution on 4.x (named types and record migrations)        | #427 |
-| v0.57.0    | Files and buckets                                                  | #428 |
-| v0.58.0    | Server endpoints (DEFINE API, GraphQL, GQL) and export/import      | #429 |
+| Version    | Theme                                                                            | Epic       |
+| ---------- | -------------------------------------------------------------------------------- | ---------- |
+| ✅ v0.52.0 | Connection resilience (native reconnect and token renewal)                       | #422       |
+| v0.53.0    | Typed errors and per-statement results                                           | #423       |
+| v0.54.0    | Sessions and transaction options                                                 | #424       |
+| v0.55.0    | Streaming QuerySet iteration                                                     | #425       |
+| v0.56.0    | New field types (sized numbers, calendar kinds, bigdecimal, regex)               | #426       |
+| v0.57.0    | Schema evolution on 4.x (named types and record migrations)                      | #427       |
+| v0.58.0    | Files and buckets; server endpoints (DEFINE API, GraphQL, GQL) and export/import | #428, #429 |
 
 ---
 
@@ -1277,7 +1277,7 @@ One release per feature epic of the official SDK 3.0, in this order, before the 
 - Documented performance benchmarks
 - Complete documentation (docstrings, migration guide, examples)
 - **Public API freeze** — no breaking changes until GA
-- ✅ Connection-level retry/reconnect: done in v0.51.0 (#422)
+- ✅ Connection-level retry/reconnect: done in v0.52.0 (#422)
 
 **Completion criteria**: E2E green on the pinned 2.x, 3.x and 4.x lines, coverage ≥ 75 %, full API docs, API-freeze
 changelog published, no regression since v0.58.0.

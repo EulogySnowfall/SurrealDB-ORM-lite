@@ -273,7 +273,7 @@ or those features available today rather than on the roadmap.
 ## Project status
 
 Surreal ORM Lite is in **alpha** (0.x): every Tier 1 to Tier 3 feature of the roadmap has shipped, and v0.50.0 moved
-it to the official SDK 3.0 and SurrealDB 4.x. The SDK 3.0 features come next, v0.51.0 to v0.58.0, then the **beta**
+it to the official SDK 3.0 and SurrealDB 4.x. The SDK 3.0 features come next, v0.52.0 to v0.58.0, then the **beta**
 phase (API freeze and hardening) in v0.59.0, on the way to GA as v3.0.0, numbered after the official SDK 3.0. The
 [release overview](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/README.md#roadmap) lists every release, and
 [docs/ROADMAP.md](https://github.com/EulogySnowfall/SurrealDB-ORM-lite/blob/main/docs/ROADMAP.md) details each one.
